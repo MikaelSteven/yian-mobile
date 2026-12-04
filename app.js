@@ -4,7 +4,7 @@
 // ============================================================
 (function () {
   'use strict';
-  const VERSION = '0.6.10';
+  const VERSION = '0.6.11';
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -301,7 +301,10 @@
     }
     if (seq !== renderSeq) return;
     const r = parseRoute();
-    if (S.view === 'acunew' && !(r.name === 'acu' && r.a === 'new')) S.acuDraft = null;
+    if (S.view === 'acunew' && S.acuDraft?._for !== location.hash) {
+      Acu_ui.persistNewDraft();
+      S.acuDraft = null;
+    }
     S.dirty = false;
     if (!S.cfg) {
       S.view = 'setup';
@@ -1205,6 +1208,7 @@
       if (!(await confirmSheet('退出并清除数据', '会清除这部手机上的医案副本、令牌和同步密码。电脑和 GitHub 上的数据不受影响。\n\n还没同步的修改会丢失，确定吗？', '清除并退出', true))) return;
       await KV.del('db');
       await KV.del('base');
+      Acu_ui?.clearDrafts();
       cfgSet(null);
       localStorage.removeItem('yian.lastSync');
       S.cfg = null;

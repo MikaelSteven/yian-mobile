@@ -384,6 +384,7 @@ main {
   color: var(--muted);
 }
 .field input[type='text'],
+.field #libraryQuery,
 .field input[type='date'],
 .field input[type='tel'],
 .field input[type='number'],
@@ -982,6 +983,13 @@ body.has-tabs #fab {
   font-size: 13px;
   color: var(--text-2);
 }
+.bed .bed-time {
+  align-self: stretch;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+}
 .bed .tm b {
   font-size: 20px;
   color: var(--text);
@@ -1153,6 +1161,16 @@ body.has-tabs #fab {
 }
 .acu-session-fields :is(select, input) { min-height: 48px; }
 .rp-attn { display: block; margin-top: 2px; font-size: 12px; }
+.point-library { margin-bottom: 76px; }
+.point-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 0 12px;
+}
+.point-library .point-option + .point-option { border-top: 1px solid var(--line); }
+.point-option input { width: 20px; height: 20px; margin: 0; accent-color: var(--primary); }
 .acu-point-tools { margin-bottom: 8px; }
 .pt-sort-hint { margin: 0 0 8px; }
 .pts.sorting .pt {

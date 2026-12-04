@@ -24,12 +24,16 @@ window.AcuUIFactory = function (api) {
   };
   const mins = (m) => Math.max(0, Math.floor(m));
   const ptsLine = (pts) => (pts || []).join('、');
-  const specialPoints = new Set(['脖子', '颈', '颈部', '后颈', '肩颈', '颈肩', '肩井', '肩', '肩部', '侧头', '头侧']);
+  const defaultRedPoints = ['脖子', '颈', '颈部', '后颈', '肩颈', '颈肩', '肩井', '肩', '肩部', '侧头', '头侧'];
+  const redPoints = () => {
+    const saved = S.db.settings?.acu?.redPoints;
+    return new Set((Array.isArray(saved) ? saved : defaultRedPoints).map(Acu.pointBase));
+  };
   const pointMark = (a, point) => {
     const mark = a.pointMarks?.[Acu.canonPoint(point)];
     return typeof mark === 'boolean' ? mark : undefined;
   };
-  const isMarked = (a, point) => pointMark(a, point) ?? Acu.partsOf(point).name.split('透').some((p) => specialPoints.has(p.trim()));
+  const isMarked = (a, point) => pointMark(a, point) ?? Acu.pointBase(point).split('透').some((p) => redPoints().has(p.trim()));
   const savedMarks = (a) => Object.fromEntries(a.points.map((p) => [p, pointMark(a, p)]).filter(([, mark]) => typeof mark === 'boolean'));
   const groups = () => Acu.groupsOf(S.db.settings);
   const customPoints = () => [...Acu.pointUsage(S.db.acu).keys()].filter((k) => !Acu.isKnownPoint(k));
@@ -241,19 +245,20 @@ window.AcuUIFactory = function (api) {
     if (document.visibilityState === 'visible') tickCountdowns();
   }, 1000);
 
-  function bedCardHtml(n) {
+  function bedCardHtml(n, drafts) {
     const a = onBed(n);
-    if (!a) return `<button class="bed empty" data-act="acu-start" data-bed="${n}"><span class="bn">${n}号床</span><span class="plus">＋</span><span class="em">空床，点这里扎针</span></button>`;
+    if (!a) return `<button class="bed empty" data-act="acu-start" data-bed="${n}"><span class="bn">${n}号床</span><span class="plus">＋</span><span class="em">${drafts[n] ? '继续扎针草稿' : '空床，点这里扎针'}</span></button>`;
     const st = Acu.statusOf(a, cfg());
     const removing = !!a.removingAt;
     const due = st.due && !removing;
     const manipLine = a.manipCancelled ? '<span class="nx">已取消行针</span>' : st.nextManip ? `<span class="nx">行针 ${hhmm(new Date(st.nextManip.at).toISOString())}（第${st.nextManip.n}次）</span>` : '';
     const removeTime = `拔针 ${hhmm(new Date(st.removeAt).toISOString())}`;
     const overdue = -st.left >= 1 ? `（超 ${mins(-st.left)} 分）` : '';
+    const timeLabel = `<b>${mins(st.elapsed)}</b> / ${st.duration} 分`;
     return `<div class="bed on${due ? ' due' : ''}" data-act="acu-bed" data-id="${esc(a.id)}">
       <span class="bn">${n}号床</span>
       <span class="who">${esc(nameOf(a))}</span>
-      <span class="tm"><b>${mins(st.elapsed)}</b> / ${st.duration} 分</span>
+      ${removing ? `<span class="tm">${timeLabel}</span>` : `<button type="button" class="tm bed-time" data-act="acu-quick-duration" data-id="${esc(a.id)}" aria-label="${n}号床，已留针 ${mins(st.elapsed)} / ${st.duration} 分，调整留针时长">${timeLabel}</button>`}
       <span class="pg"><i style="width:${Math.round(st.progress * 100)}%"></i></span>
       ${removing ? '<span class="nx">拔针核对中 · 计时已停止</span>' : `${manipLine}<span class="nx">${removeTime} ${countdownHtml(st.removeAt)}${overdue}</span>`}
       <span class="acts">
@@ -265,7 +270,8 @@ window.AcuUIFactory = function (api) {
   function bedsHtml() {
     const c = cfg();
     const L = Acu.bedLayout(c.beds);
-    return `<div class="beds" style="grid-template-columns:repeat(${L.cols},minmax(0,1fr))">${L.beds.map((b) => `<div class="bedcell" style="grid-column:${b.col};grid-row:${b.row}">${bedCardHtml(b.bed)}</div>`).join('')}</div>`;
+    const drafts = readDrafts();
+    return `<div class="beds" style="grid-template-columns:repeat(${L.cols},minmax(0,1fr))">${L.beds.map((b) => `<div class="bedcell" style="grid-column:${b.col};grid-row:${b.row}">${bedCardHtml(b.bed, drafts)}</div>`).join('')}</div>`;
   }
   function todayHtml() {
     const t = Acu.todayStr();
@@ -587,6 +593,60 @@ window.AcuUIFactory = function (api) {
   // ============================================================
   // 开始扎针 / 编辑记录
   // ============================================================
+  const draftStoreKey = () => 'yian.acuDrafts.' + S.cfg.repo;
+  let draftFallback = null;
+  function readDrafts() {
+    if (draftFallback) return draftFallback;
+    try {
+      return JSON.parse(localStorage.getItem(draftStoreKey())) || {};
+    } catch {
+      return {};
+    }
+  }
+  function writeDraft(d, draft) {
+    const drafts = readDrafts();
+    if (draft) drafts[d._draftKey] = draft;
+    else delete drafts[d._draftKey];
+    try {
+      localStorage.setItem(draftStoreKey(), JSON.stringify(drafts));
+      draftFallback = null;
+    } catch {
+      if (!draftFallback) toast('手机存储写入失败，请先保留应用运行', 'warn');
+      draftFallback = drafts;
+    }
+  }
+  function newDraft(entry) {
+    const pid = entry.startsWith('p:') ? entry.slice(2) : null;
+    const d = {
+      _for: location.hash, _draftKey: pid ? 'p:' + pid : String(Number(entry) || 0),
+      _sessionId: Acu.uid(), id: null, patientId: pid, bed: pid ? null : Number(entry) || null,
+      points: [], symptoms: '', q: '', pending: '',
+    };
+    const saved = readDrafts()[d._draftKey];
+    if (saved && !(S.db.acu || []).some((a) => a.id === saved._sessionId)) return Object.assign(d, saved);
+    if (saved) writeDraft(d, null);
+    return d;
+  }
+  function persistNewDraft() {
+    const d = S.acuDraft;
+    if (!S.cfg || S.view !== 'acunew' || !d?._draftKey || !$('#aform')) return;
+    const pending = $('#ptIn').value;
+    const symptoms = $('#aSym').value;
+    const hasContent = !!(d.newName || d.points.length || pending.trim() || symptoms.trim());
+    const { _sessionId, patientId, newName, newGender, points, pointMarks } = d;
+    if (hasContent) writeDraft(d, {
+      _sessionId, patientId, newName, newGender, points, pointMarks, pending, symptoms,
+      bed: Number($('#aBed').value) || null, durationMin: $('#aDuration').value,
+    });
+    else if (readDrafts()[d._draftKey]) writeDraft(d, null);
+    $('#discardAcuDraft').hidden = !hasContent;
+  }
+  window.addEventListener('pagehide', persistNewDraft);
+  function clearDrafts() {
+    draftFallback = null;
+    localStorage.removeItem(draftStoreKey());
+  }
+
   function patientPickHtml(d) {
     if (d.patientId) {
       const p = getPatient(d.patientId);
@@ -622,8 +682,43 @@ window.AcuUIFactory = function (api) {
     }).join('');
     return `<div class="two acu-session-fields">
       <label class="field"><span>床位</span><select id="aBed" name="bed" required><option value="">选空床</option>${beds}</select></label>
-      <label class="field"><span>留针时长（分钟）</span><input type="number" id="aDuration" name="duration" inputmode="numeric" min="5" max="240" step="1" required value="${esc(d.durationMin ?? c.duration)}" /></label>
+      ${durationField(d.durationMin ?? c.duration)}
     </div>`;
+  }
+  const durationField = (value) => `<label class="field"><span>留针时长（分钟）</span><input type="number" id="aDuration" name="duration" inputmode="numeric" min="5" max="240" step="1" required value="${esc(value)}" /></label>`;
+
+  async function quickDuration(id) {
+    const a = getAcu(id);
+    if (!Acu.isActive(a) || a.removingAt) return;
+    const st = Acu.statusOf(a, cfg());
+    const value = await sheet({
+      title: '调整留针时长',
+      body: `<p class="sheet-sub">已留针 ${mins(st.elapsed)} 分钟，输入此次留针的总时长。</p><form id="quickDuration">${durationField(st.duration)}</form>`,
+      buttons: [{ text: '取消', value: null }, { text: '保存', value: null, primary: true }],
+      onOpen: (box, done) => {
+        const form = $('#quickDuration', box);
+        const input = $('#aDuration', form);
+        const save = $$('.btns .btn', box)[1];
+        save.type = 'submit';
+        save.setAttribute('form', form.id);
+        save.addEventListener('click', (e) => e.stopImmediatePropagation(), true);
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          done(input.valueAsNumber);
+        });
+      },
+    });
+    if (value == null || value === st.duration) return;
+    const ok = await commit(() => {
+      const current = getAcu(id);
+      if (!Acu.isActive(current) || current.removingAt) throw new Error('该床已进入拔针核对或已结束留针');
+      current.durationMin = value;
+      current.updatedAt = new Date().toISOString();
+    });
+    if (!ok) return;
+    refresh();
+    if ((await reconcile()) === false) return toast('时长已保存，系统闹钟未更新', 'warn');
+    toast(`留针时长已改为 ${value} 分钟`);
   }
 
   function formHtml(d) {
@@ -646,23 +741,23 @@ window.AcuUIFactory = function (api) {
     </form>`;
   }
 
-  function viewForm(id, bed) {
+  function viewForm(id, entry = '') {
     const a = id ? getAcu(id) : null;
     S.view = id ? 'acuedit' : 'acunew';
     S.formHash = location.hash;
     if (!S.acuDraft || S.acuDraft._for !== location.hash) {
-      S.acuDraft = a ? Object.assign(JSON.parse(JSON.stringify(a)), { _for: location.hash, points: (a.points || []).map(Acu.canonPoint) }) : { _for: location.hash, id: null, patientId: S.acuPresetPatient || null, bed: Number(bed) || null, points: [], symptoms: '', q: '' };
-      S.acuPresetPatient = null;
+      S.acuDraft = a ? Object.assign(JSON.parse(JSON.stringify(a)), { _for: location.hash, points: (a.points || []).map(Acu.canonPoint) }) : newDraft(entry);
     }
     const d = S.acuDraft;
     page({
-      barHtml: bar(backBtn, id ? (Acu.isActive(a) ? '留针中' : '扎针记录') : '开始扎针'),
+      barHtml: bar(backBtn, id ? (Acu.isActive(a) ? '留针中' : '扎针记录') : '开始扎针', id ? '' : '<button type="button" class="lbtn" id="discardAcuDraft" data-act="acu-discard-draft" hidden>丢弃草稿</button>'),
       html: formHtml(d),
       savebar: id ? `<button class="red" data-act="acu-del" type="button">删除</button>${Acu.isActive(a) ? '<button class="gray" data-act="acu-remove" data-id="' + esc(id) + '" type="button">拔针</button>' : ''}<button data-act="acu-save" type="button">保存</button>` : `<button data-act="acu-go" type="button">开始留针</button>`,
     });
     bindForm(d);
   }
   function bindForm(d) {
+    $('#ptIn').value = d.pending || '';
     const pq = $('#pq');
     if (pq)
       pq.addEventListener('input', (e) => {
@@ -673,11 +768,14 @@ window.AcuUIFactory = function (api) {
       S.dirty = !!d.id;
       const n = $('#ncount');
       if (n) n.textContent = d.points.length ? `${d.points.length} 穴` : '';
+      if (!d.id) persistNewDraft();
     });
     $('#aform').addEventListener('input', (e) => {
+      if (!d.id) return persistNewDraft();
       if (e.target.id === 'ptIn' || e.target.id === 'pq') return;
       if (d.id) S.dirty = true;
     });
+    if (!d.id) persistNewDraft();
   }
   function readForm(d) {
     const v = (id) => {
@@ -688,6 +786,8 @@ window.AcuUIFactory = function (api) {
     if (v('aFeel') !== undefined) d.feeling = v('aFeel').trim();
     const pending = v('ptIn');
     if (pending && pending.trim()) for (const p of Acu.expandGroups(Acu.splitPoints(pending), groups())) Acu.addPoint(d.points, Acu.canonPoint(p));
+    d.pending = '';
+    $('#ptIn').value = '';
     d.points = (d.points || []).map(Acu.canonPoint);
     if (v('aDate') !== undefined && v('aDate')) d.date = v('aDate');
     if (v('aBed') !== undefined) d.bed = Number(v('aBed')) || null;
@@ -709,16 +809,17 @@ window.AcuUIFactory = function (api) {
   }
 
   function createPatientIfNeeded(db, d, now) {
-    if (d.patientId || !d.newName) return;
+    if (d.patientId) return d.patientId;
     const id = Logic.uid('p');
     db.patients.push({ id, name: d.newName, gender: d.newGender || '', birth: '', birthYear: '', phone: '', allergy: '', history: '', note: '', tags: [], py: null, pyFull: null, createdAt: now, updatedAt: now });
-    d.patientId = id;
-    d.newName = '';
+    return id;
   }
 
   async function startSession() {
     const d = S.acuDraft;
+    if (!d?._draftKey) return;
     readForm(d);
+    persistNewDraft();
     if (!d.patientId && !d.newName) return toast('先选患者', 'warn');
     if (!validSessionFields(d)) return;
     if (!d.points.length && !(await confirmSheet('还没写穴位', '不写穴位也可以开始，拔针时就没法逐个核对了。要先加穴位吗？', '直接开始'))) return;
@@ -726,14 +827,16 @@ window.AcuUIFactory = function (api) {
     const now = new Date();
     const iso = now.toISOString();
     const c = cfg();
-    const id = Acu.uid();
+    const id = d._sessionId;
     const ok = await commit((db) => {
+      if (db.acu?.some((a) => a.id === id)) throw new Error('这份草稿已经开始留针');
       if (d.bed > cfg().beds || onBed(d.bed)) throw new Error('这张床已不可用，请选其他空床');
       if (!Array.isArray(db.acu)) db.acu = [];
-      createPatientIfNeeded(db, d, iso);
-      db.acu.push({ id, patientId: d.patientId, date: Acu.todayStr(now), bed: d.bed, points: d.points.slice(), pointMarks: savedMarks(d), symptoms: d.symptoms || '', feeling: '', note: '', status: 'active', startAt: iso, endAt: null, durationMin: Number(d.durationMin), intervalMin: c.interval, manip: [], createdAt: iso, updatedAt: iso });
+      const patientId = createPatientIfNeeded(db, d, iso);
+      db.acu.push({ id, patientId, date: Acu.todayStr(now), bed: d.bed, points: d.points.slice(), pointMarks: savedMarks(d), symptoms: d.symptoms || '', feeling: '', note: '', status: 'active', startAt: iso, endAt: null, durationMin: Number(d.durationMin), intervalMin: c.interval, manip: [], createdAt: iso, updatedAt: iso });
     });
     if (!ok) return;
+    writeDraft(d, null);
     S.acuDraft = null;
     S.dirty = false;
     await maybeAskPerms();
@@ -1091,6 +1194,7 @@ window.AcuUIFactory = function (api) {
       <div class="kv"><b>留针</b><span class="stepper"><button type="button" class="lbtn" data-act="acu-dur" data-d="-5">－</button><b>${c.duration} 分钟</b><button type="button" class="lbtn" data-act="acu-dur" data-d="5">＋</button></span></div>
       <div class="kv"><b>行针间隔</b><span class="stepper"><button type="button" class="lbtn" data-act="acu-int" data-d="-5">－</button><b>${c.interval ? c.interval + ' 分钟' : '不提醒'}</b><button type="button" class="lbtn" data-act="acu-int" data-d="5">＋</button></span></div>
       <div class="kv"><b>闹钟</b><span id="permBox">检查中…</span></div>
+      <button type="button" class="btn block" data-act="acu-library">穴位库 · 默认标红</button>
       <label class="field" style="margin-top:8px"><span>穴组（一行一个：名称：穴位、穴位…）</span><textarea id="grpText" rows="3" style="width:100%;padding:8px;border:1px solid var(--line-2);border-radius:8px;font-size:15px">${esc(groupsText())}</textarea></label>
       <button class="btn block" data-act="acu-groups">保存穴组</button>
       <label class="field" style="margin-top:8px"><span>自定义穴位（书上没有的穴位、常刺血的部位，一行一个。别名：间谷=间骨；平时刺血的：脚刺痛处（刺血））</span><textarea id="custText" rows="4" style="width:100%;padding:8px;border:1px solid var(--line-2);border-radius:8px;font-size:15px">${esc(Acu.customText(useCustom()))}</textarea></label>
@@ -1098,6 +1202,70 @@ window.AcuUIFactory = function (api) {
       <div class="two"><button class="btn" data-act="acu-test" data-k="manip">试听行针铃</button><button class="btn" data-act="acu-test" data-k="remove">试听拔针铃</button></div>
       <p class="hint">床位排布：右上 1、右下 2、左上 3、左下 4，加的床位继续往左排。改了留针时长只影响之后开始的人。</p>
     </div>`;
+  }
+
+  function viewPointLibrary() {
+    S.view = 'acupoints';
+    const custom = useCustom().map((p) => p.name);
+    const saved = redPoints();
+    const selected = new Set(saved);
+    const used = [...usage().keys()].flatMap((p) => p.split('透'));
+    const names = [...new Set([...saved, ...defaultRedPoints, ...Acu.POINTS, ...custom, ...used].map(Acu.pointBase).filter(Boolean))];
+    const alphabetic = [...names].sort((a, b) => Number(saved.has(b)) - Number(saved.has(a)) || a.localeCompare(b, 'zh'));
+    const searchNames = new Map(names.map((p) => [p, usage().get(p) || 0]));
+    page({
+      barHtml: bar(backBtn, '穴位库'),
+      html: `<form id="pointLibrary">
+        <label class="field"><span>搜索穴位</span><input type="search" id="libraryQuery" name="query" placeholder="名称或拼音首字母" autocomplete="off" /></label>
+        <label class="point-option"><input type="checkbox" id="librarySelected" name="onlyMarked" />只看默认标红</label>
+        <div class="list point-library" id="pointChoices"></div>
+      </form>`,
+      savebar: '<button type="submit" form="pointLibrary">保存默认标红</button>',
+    });
+    const form = $('#pointLibrary');
+    const query = $('#libraryQuery');
+    const markedOnly = $('#librarySelected');
+    const choices = $('#pointChoices');
+    const draw = () => {
+      const q = query.value.trim();
+      const matches = q ? Acu.searchPoints(q, searchNames, names.length) : alphabetic;
+      choices.innerHTML = matches.filter((p) => !markedOnly.checked || selected.has(p))
+        .map((p) => `<label class="point-option"><input type="checkbox" name="point" value="${esc(p)}" ${selected.has(p) ? 'checked' : ''} /><span>${esc(p)}</span></label>`).join('')
+        || '<p class="empty">没有找到穴位</p>';
+    };
+    draw();
+    query.addEventListener('input', draw);
+    query.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) e.preventDefault();
+    });
+    markedOnly.addEventListener('change', draw);
+    choices.addEventListener('change', (e) => {
+      const { checked, value } = e.target;
+      if (checked) selected.add(value);
+      else selected.delete(value);
+      if (markedOnly.checked) {
+        draw();
+        markedOnly.focus();
+      }
+    });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submit = e.submitter || $('.savebar button');
+      submit.disabled = true;
+      const ok = await commit((db) => {
+        const current = redPoints();
+        for (const point of saved) if (!selected.has(point)) current.delete(point);
+        for (const point of selected) if (!saved.has(point)) current.add(point);
+        db.settings = db.settings || {};
+        db.settings.acu = { ...db.settings.acu, redPoints: [...current] };
+      });
+      if (!ok) {
+        submit.disabled = false;
+        return;
+      }
+      toast('已保存默认标红');
+      back('/set');
+    });
   }
   function groupsText() {
     const g = groups();
@@ -1188,6 +1356,7 @@ window.AcuUIFactory = function (api) {
     if (r.a === 'new') viewForm(null, r.b);
     else if (r.a === 'e' && getAcu(r.b)) viewForm(r.b);
     else if (r.a === 'all') viewAll();
+    else if (r.a === 'library') viewPointLibrary();
     else if (r.a === 'import') {
       viewImport();
       bindImport();
@@ -1209,13 +1378,20 @@ window.AcuUIFactory = function (api) {
     },
     'acu-start': (el) => {
       S.acuDraft = null;
-      S.acuPresetPatient = null;
       go('/acu/new/' + el.dataset.bed);
     },
     'acu-startp': (el) => {
-      S.acuPresetPatient = el.dataset.id;
       S.acuDraft = null;
-      go('/acu/new/');
+      go('/acu/new/p:' + encodeURIComponent(el.dataset.id));
+    },
+    'acu-quick-duration': (el) => quickDuration(el.dataset.id),
+    'acu-library': () => go('/acu/library'),
+    'acu-discard-draft': async () => {
+      const d = S.acuDraft;
+      if (!d?._draftKey || !(await confirmSheet('丢弃扎针草稿', '这份草稿里填写的内容会被清除。', '丢弃', true)) || S.acuDraft !== d) return;
+      writeDraft(d, null);
+      S.acuDraft = null;
+      viewForm(null, d._draftKey);
     },
     'acu-bed': (el, e) => {
       if (e && e.target.closest('.mini')) return;
@@ -1256,7 +1432,7 @@ window.AcuUIFactory = function (api) {
       const d = S.acuDraft;
       const name = (d.q || '').trim();
       const g = await sheet({ title: `新患者「${name}」`, body: '<p>性别（之后可以在档案里补全其他信息）</p>', buttons: [{ text: '男', value: '男' }, { text: '女', value: '女' }, { text: '先不填', value: '' }] });
-      if (g === null) return;
+      if (g === null || S.acuDraft !== d) return;
       d.newName = name;
       d.newGender = g;
       readForm(d);
@@ -1349,6 +1525,8 @@ window.AcuUIFactory = function (api) {
     acts,
     refresh,
     reconcile,
+    persistNewDraft,
+    clearDrafts,
     fillPerm,
     patientSectionHtml,
     settingsCardHtml,
