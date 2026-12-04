@@ -277,6 +277,10 @@
   // ---------- 留针计时 ----------
   const isActive = (a) => !!a && !a.deletedAt && a.status === 'active';
   const durOf = (a, cfg) => (a && a.durationMin) || (cfg && cfg.duration) || DEFAULTS.duration;
+  const removalTime = (a, cfg, start) => {
+    const at = Date.parse(a.plannedRemoveAt);
+    return at > start ? at : start + durOf(a, cfg) * 60000;
+  };
   const intOf = (a, cfg) => {
     const v = a && a.intervalMin != null ? a.intervalMin : cfg && cfg.interval != null ? cfg.interval : DEFAULTS.interval;
     return v;
@@ -287,14 +291,15 @@
     if (!isActive(a) || !a.startAt || a.removingAt) return [];
     const t0 = new Date(a.startAt).getTime();
     if (!Number.isFinite(t0)) return [];
-    const dur = durOf(a, cfg);
+    const removeAt = removalTime(a, cfg, t0);
+    const remindAt = removeAt - 90000;
     const iv = intOf(a, cfg);
     const out = [];
     // 保留旧通知编号，较密的间隔用独立编号，避免覆盖拔针提醒。
-    if (!a.manipCancelled && iv > 0) for (let k = 1; k * iv < dur - 1.5; k++) out.push({ idx: k < 50 ? k : k + 14, kind: 'manip', n: k, at: t0 + k * iv * 60000 });
-    out.push({ idx: 50, kind: 'remove', n: 0, at: t0 + dur * 60000 - 90000 });
-    out.push({ idx: 51, kind: 'remove', n: 1, at: t0 + (dur + 5) * 60000 });
-    out.push({ idx: 52, kind: 'remove', n: 2, at: t0 + (dur + 10) * 60000 });
+    if (!a.manipCancelled && iv > 0) for (let k = 1; t0 + k * iv * 60000 < remindAt; k++) out.push({ idx: k < 50 ? k : k + 14, kind: 'manip', n: k, at: t0 + k * iv * 60000 });
+    out.push({ idx: 50, kind: 'remove', n: 0, at: remindAt });
+    out.push({ idx: 51, kind: 'remove', n: 1, at: removeAt + 5 * 60000 });
+    out.push({ idx: 52, kind: 'remove', n: 2, at: removeAt + 10 * 60000 });
     return out;
   }
 
@@ -313,11 +318,11 @@
   // 现在的状态：留了多久、下一次行针、几点拔针、是否已到时间
   function statusOf(a, cfg, now = Date.now()) {
     const t0 = new Date(a.startAt).getTime();
-    const dur = durOf(a, cfg);
+    const removeAt = removalTime(a, cfg, t0);
+    const dur = (removeAt - t0) / 60000;
     const iv = intOf(a, cfg);
     const clock = Date.parse(a.removingAt) || now;
     const elapsed = Math.max(0, (clock - t0) / 60000);
-    const removeAt = t0 + dur * 60000;
     const al = alarmsOf(a, cfg).filter((x) => x.kind === 'manip');
     const manipDone = (a.manip || []).length;
     const next = al.find((x) => x.n > manipDone && x.at > now) || null;
@@ -333,7 +338,7 @@
       manipDone,
       progress: Math.min(1, elapsed / dur),
       interval: iv,
-      duration: dur,
+      duration: Math.round(dur),
     };
   }
 

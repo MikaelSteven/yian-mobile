@@ -385,6 +385,7 @@ main {
 }
 .field input[type='text'],
 .field #libraryQuery,
+.field #extendClock,
 .field input[type='date'],
 .field input[type='tel'],
 .field input[type='number'],
@@ -1161,6 +1162,10 @@ body.has-tabs #fab {
 }
 .acu-session-fields :is(select, input) { min-height: 48px; }
 .rp-attn { display: block; margin-top: 2px; font-size: 12px; }
+#extendAcu .chips label { display: inline-flex; align-items: center; min-height: 44px; gap: 6px; }
+#extendAcu input[type='radio'] { accent-color: var(--primary); }
+#extendAcuBtn { margin-top: 8px; }
+.acu-extension-preview { margin-top: 10px; }
 .point-library { margin-bottom: 76px; }
 .point-option {
   display: flex;

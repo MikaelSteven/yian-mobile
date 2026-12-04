@@ -242,7 +242,9 @@ window.AcuUIFactory = function (api) {
     }
   }
   setInterval(() => {
-    if (document.visibilityState === 'visible') tickCountdowns();
+    if (document.visibilityState !== 'visible') return;
+    tickCountdowns();
+    maybeAutoRemoval();
   }, 1000);
 
   function bedCardHtml(n, drafts) {
@@ -331,6 +333,7 @@ window.AcuUIFactory = function (api) {
     if (document.visibilityState !== 'visible') return;
     refresh();
     tickCountdowns();
+    maybeAutoRemoval();
     if (nativeReconcile) {
       reconcile();
       fillPerm();
@@ -505,8 +508,9 @@ window.AcuUIFactory = function (api) {
       let names;
       if (q) names = Acu.searchPoints(q, usage(), 14, groups());
       else {
-        const u = [...usage().entries()].sort((a, b) => b[1] - a[1]).map((x) => x[0]);
-        names = [...new Set(u.concat(COMMON))].slice(0, 16);
+        const u = [...usage().keys()].sort((a, b) => usage().get(b) - usage().get(a));
+        const selected = new Set(d.points.map(Acu.pointBase));
+        names = [...new Set([...u, ...COMMON, ...Acu.POINTS])].filter((p) => !selected.has(p)).slice(0, 32);
       }
       names = names.filter((n) => !d.points.some((p) => Acu.pointBase(p) === n));
       const gs = groups();
@@ -713,6 +717,7 @@ window.AcuUIFactory = function (api) {
       const current = getAcu(id);
       if (!Acu.isActive(current) || current.removingAt) throw new Error('该床已进入拔针核对或已结束留针');
       current.durationMin = value;
+      delete current.plannedRemoveAt;
       current.updatedAt = new Date().toISOString();
     });
     if (!ok) return;
@@ -848,6 +853,7 @@ window.AcuUIFactory = function (api) {
   async function saveForm({ auto = false } = {}) {
     const d = S.acuDraft;
     if (!d || !d.id || !$('#aform')) return true;
+    const initialDuration = Number($('#aDuration')?.defaultValue);
     readForm(d);
     if (!validSessionFields(d)) return false;
     const now = new Date().toISOString();
@@ -855,11 +861,18 @@ window.AcuUIFactory = function (api) {
       const x = db.acu.find((q) => q.id === d.id);
       if (!x) throw new Error('这条记录已被删除');
       Object.assign(x, { points: d.points.slice(), pointMarks: savedMarks(d), symptoms: d.symptoms || '', feeling: d.feeling || '', date: d.date || x.date, updatedAt: now });
-      if (Acu.isActive(x) && !x.removingAt) Object.assign(x, { bed: d.bed, durationMin: Number(d.durationMin) || x.durationMin });
+      if (Acu.isActive(x) && !x.removingAt) {
+        x.bed = d.bed;
+        if (initialDuration && Number(d.durationMin) !== initialDuration) {
+          x.durationMin = Number(d.durationMin) || x.durationMin;
+          delete x.plannedRemoveAt;
+        }
+      }
       if (x.status === 'done') {
         Object.assign(x, { bed: null, startAt: null, endAt: null, manip: [] });
         delete x.manipCancelled;
         delete x.removingAt;
+        delete x.plannedRemoveAt;
       }
     });
     if (!ok) return false;
@@ -903,19 +916,40 @@ window.AcuUIFactory = function (api) {
 
   const removalOpen = new Set();
   const removalChecks = new Map();
-  async function removeFlow(id) {
+  const shownDeadlines = new Map();
+  let notificationBed;
+  function maybeAutoRemoval() {
+    if (!S.cfg || document.visibilityState !== 'visible' || removalOpen.size || $('#sheetRoot .sheet-mask')) return;
+    const now = Date.now();
+    const editing = S.view === 'acuedit' && (S.dirty || $('#ptIn')?.value.trim()) ? S.acuDraft?.id : null;
+    const pending = activeList().filter((a) => !a.removingAt && a.id !== editing)
+      .map((a) => ({ id: a.id, at: Acu.statusOf(a, cfg(), now).removeAt }))
+      .filter(({ at }) => at <= now)
+      .sort((a, b) => a.at - b.at);
+    const target = pending.find(({ id }) => id === notificationBed)
+      || pending.find(({ id, at }) => shownDeadlines.get(id) !== at);
+    if (!target) return;
+    if (target.id === notificationBed) notificationBed = null;
+    void removeFlow(target.id, true);
+  }
+
+  async function removeFlow(id, automatic = false) {
     if (!Acu.isActive(getAcu(id)) || removalOpen.has(id)) return;
     removalOpen.add(id);
     const pressedAt = new Date().toISOString();
     try {
-      if (S.view === 'acuedit' && S.acuDraft?.id === id && (S.dirty || $('#ptIn')?.value.trim())) {
+      if (!automatic && S.view === 'acuedit' && S.acuDraft?.id === id && (S.dirty || $('#ptIn')?.value.trim())) {
         if (!(await saveForm())) return;
       }
       const a = getAcu(id);
       if (!Acu.isActive(a)) return;
-      if (!a.removingAt && !(await setRemoving(id, pressedAt))) return;
+      if (!automatic && !a.removingAt && !(await setRemoving(id, pressedAt))) return;
       const current = getAcu(id);
-      if (Acu.isActive(current)) await checkRemoval(current);
+      if (Acu.isActive(current)) {
+        const status = Acu.statusOf(current, cfg());
+        if (status.due) shownDeadlines.set(id, status.removeAt);
+        await checkRemoval(current);
+      }
     } finally {
       removalOpen.delete(id);
     }
@@ -935,24 +969,105 @@ window.AcuUIFactory = function (api) {
     return true;
   }
 
+  async function extendSession(a) {
+    const oldDeadline = Acu.statusOf(a, cfg()).removeAt;
+    const clockLabel = (target, now) => {
+      const date = new Date(target);
+      const day = date.toDateString() === new Date(now).toDateString() ? '今天' : '次日';
+      return `${day} ${hhmm(date)}`;
+    };
+    const at = await sheet({
+      title: '继续留针',
+      body: `<form id="extendAcu">
+        <div class="chips">
+          <label><input type="radio" name="extension" value="minutes" checked /> 延长多久</label>
+          <label><input type="radio" name="extension" value="clock" /> 扎到几点</label>
+        </div>
+        <label class="field"><span>延长分钟数</span><input id="extendMinutes" name="minutes" type="number" min="1" max="240" inputmode="numeric" required value="10" /></label>
+        <label class="field" hidden><span>拔针时刻</span><input id="extendClock" name="clock" type="time" required disabled /></label>
+        <p class="sheet-sub acu-extension-preview" id="extensionPreview"></p>
+      </form>`,
+      buttons: [{ text: '返回核对', value: null }, { text: '继续留针', value: null, primary: true }],
+      onOpen: (box, done) => {
+        const form = $('#extendAcu', box);
+        const minutes = $('#extendMinutes', form);
+        const clock = $('#extendClock', form);
+        clock.value = hhmm(new Date(Math.ceil(Math.max(Date.now(), oldDeadline) / 60000) * 60000 + 10 * 60000));
+        const save = $$('.btns .btn', box)[1];
+        save.type = 'submit';
+        save.setAttribute('form', form.id);
+        save.addEventListener('click', (e) => e.stopImmediatePropagation(), true);
+        const getAt = (now) => {
+          if (clock.disabled) return Math.max(now, oldDeadline) + minutes.valueAsNumber * 60000;
+          const [hour, minute] = clock.value.split(':').map(Number);
+          if (!clock.value) return NaN;
+          const date = new Date(now);
+          date.setHours(hour, minute, 0, 0);
+          if (date <= now) date.setDate(date.getDate() + 1);
+          return date.getTime();
+        };
+        const update = () => {
+          const useClock = form.elements.extension.value === 'clock';
+          minutes.disabled = minutes.parentElement.hidden = useClock;
+          clock.disabled = clock.parentElement.hidden = !useClock;
+          clock.setCustomValidity('');
+          const now = Date.now();
+          const target = getAt(now);
+          $('#extensionPreview', form).textContent = target > Math.max(now, oldDeadline) ? `预计拔针 ${clockLabel(target, now)}` : '';
+        };
+        form.addEventListener('input', update);
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const now = Date.now();
+          const target = getAt(now);
+          if (target <= Math.max(now, oldDeadline)) {
+            clock.setCustomValidity('请选择比原计划拔针更晚的时刻');
+            clock.reportValidity();
+            return;
+          }
+          done(target);
+        });
+        update();
+      },
+    });
+    if (!Number.isFinite(at)) return false;
+    const ok = await commit(() => {
+      const current = getAcu(a.id);
+      if (!Acu.isActive(current) || at <= Math.max(Date.now(), Acu.statusOf(current, cfg()).removeAt)) throw new Error('拔针时间已变化，请重新选择');
+      current.plannedRemoveAt = new Date(at).toISOString();
+      current.durationMin = Acu.statusOf(current, cfg()).duration;
+      delete current.removingAt;
+      current.updatedAt = new Date().toISOString();
+    });
+    if (!ok) return false;
+    removalChecks.delete(a.id);
+    refresh();
+    if ((await reconcile()) === false) toast('时间已保存，系统闹钟未更新', 'warn');
+    else toast(`已续针，${clockLabel(at, Date.now())} 拔针`);
+    return true;
+  }
+
   // 拔针：列出所有穴位，一个一个点过才能确认
   async function checkRemoval(a) {
     const id = a.id;
     const pts = (a.points || []).filter(Acu.needsRemoval);
     const skip = (a.points || []).filter((p) => !Acu.needsRemoval(p));
     const body = document.createElement('div');
-    body.innerHTML = `${pts.length ? `<p class="sheet-sub">计时已停止。拔一个点一个，全部点完才能确认（共 ${pts.length} 处）${skip.length ? `<br>刺血、灸的不用拔：${esc(skip.join('、'))}` : ''}</p>
+    const timing = a.removingAt ? '计时已停止。' : '已到拔针时间。';
+    body.innerHTML = `${pts.length ? `<p class="sheet-sub"><span id="removalTiming">${timing}</span>拔一个点一个，全部点完才能确认（共 ${pts.length} 处）${skip.length ? `<br>刺血、灸的不用拔：${esc(skip.join('、'))}` : ''}</p>
         <div class="rmv">${pts.map((p, i) => {
           const marked = isMarked(a, p);
           return `<button type="button" class="rp${marked ? ' marked' : ''}" data-i="${i}" aria-pressed="false"><span>${esc(p)}</span>${marked ? '<span class="rp-attn">重点</span>' : ''}${Acu.needleCount(p) > 1 ? '<small>两侧</small>' : ''}</button>`;
         }).join('')}</div>
         <p class="rmv-c" id="rmvC">已核对 0 / ${pts.length}</p>`
-      : '<p>计时已停止。这次没有写穴位，无法逐个核对。请自己确认针都拔干净了。</p>'}
+      : `<p>${timing}这次没有写穴位，无法逐个核对。请自己确认针都拔干净了。</p>`}
+      <button type="button" class="lbtn" id="extendAcuBtn">继续留针</button>
       <label class="field" style="margin-top:10px"><span>针后感觉（选填）</span><textarea id="rFeel" rows="2" style="min-height:60px">${esc(a.feeling || '')}</textarea></label>`;
     const signature = JSON.stringify(pts);
     const previous = removalChecks.get(id);
     const done = previous?.signature === signature ? previous.done : new Set();
     removalChecks.set(id, { signature, done });
+    let pauseOnCheck;
     const v = await sheet({
       title: `拔针：${a.bed ? a.bed + '号床 ' : ''}${nameOf(a)}`,
       body,
@@ -960,10 +1075,15 @@ window.AcuUIFactory = function (api) {
         { text: '恢复计时', value: 'leave' },
         { text: '确认已全部拔针', value: 'ok', primary: true },
       ],
-      onOpen: (box) => {
+      onOpen: (box, closeChecklist) => {
         const [backBtn, okBtn] = $$('.btns .btn', box);
+        const extend = $('#extendAcuBtn', box);
+        extend.addEventListener('click', () => {
+          if (!done.size && !pauseOnCheck) closeChecklist('extend');
+        });
         const upd = () => {
-          backBtn.textContent = done.size ? '稍后继续' : '恢复计时';
+          backBtn.textContent = done.size ? '稍后继续' : getAcu(id)?.removingAt ? '恢复计时' : '关闭';
+          extend.hidden = !!done.size || !!pauseOnCheck;
           okBtn.disabled = done.size < pts.length;
           okBtn.textContent = done.size < pts.length ? `还有 ${pts.length - done.size} 个没核对` : '确认已全部拔针';
           const c = $('#rmvC', box);
@@ -973,9 +1093,19 @@ window.AcuUIFactory = function (api) {
             b.setAttribute('aria-pressed', String(done.has(i)));
           });
         };
-        box.addEventListener('click', (e) => {
+        box.addEventListener('click', async (e) => {
           const b = e.target.closest('.rp');
           if (!b) return;
+          if (pauseOnCheck || !getAcu(id)?.removingAt) {
+            extend.hidden = true;
+            pauseOnCheck ||= setRemoving(id, new Date().toISOString());
+            if (!(await pauseOnCheck)) {
+              pauseOnCheck = null;
+              upd();
+              return;
+            }
+            $('#removalTiming', box).textContent = '计时已停止。';
+          }
           const i = Number(b.dataset.i);
           if (done.has(i)) done.delete(i);
           else done.add(i);
@@ -984,7 +1114,14 @@ window.AcuUIFactory = function (api) {
         upd();
       },
     });
-    if (v === 'leave' && !done.size && await setRemoving(id, null)) removalChecks.delete(id);
+    if (v === 'extend') {
+      if (!(await extendSession(a))) {
+        const current = getAcu(id);
+        if (Acu.isActive(current)) await checkRemoval(current);
+      }
+      return;
+    }
+    if (v === 'leave' && !done.size && getAcu(id)?.removingAt && await setRemoving(id, null)) removalChecks.delete(id);
     if (v !== 'ok') return;
     const feel = ($('#rFeel', body) || {}).value || '';
     const now = new Date().toISOString();
@@ -994,12 +1131,14 @@ window.AcuUIFactory = function (api) {
       Object.assign(x, { status: 'done', date: x.date || Acu.todayStr(new Date(x.startAt || now)), bed: null, startAt: null, endAt: null, manip: [], feeling: feel.trim(), updatedAt: now });
       delete x.manipCancelled;
       delete x.removingAt;
+      delete x.plannedRemoveAt;
     });
     if (!ok) return;
     removalChecks.delete(id);
+    shownDeadlines.delete(id);
     await reconcile();
     toast(`${nameOf(a)} 已拔针`, 'ok');
-    if (S.view === 'acuedit') {
+    if (S.view === 'acuedit' && S.acuDraft?.id === id) {
       S.acuDraft = null;
       S.dirty = false;
       back('/acu');
@@ -1211,8 +1350,14 @@ window.AcuUIFactory = function (api) {
     const selected = new Set(saved);
     const used = [...usage().keys()].flatMap((p) => p.split('透'));
     const names = [...new Set([...saved, ...defaultRedPoints, ...Acu.POINTS, ...custom, ...used].map(Acu.pointBase).filter(Boolean))];
-    const alphabetic = [...names].sort((a, b) => Number(saved.has(b)) - Number(saved.has(a)) || a.localeCompare(b, 'zh'));
-    const searchNames = new Map(names.map((p) => [p, usage().get(p) || 0]));
+    const counts = new Map();
+    for (const [point, count] of usage()) {
+      for (const part of new Set(point.split('透').map(Acu.pointBase))) {
+        counts.set(part, (counts.get(part) || 0) + count);
+      }
+    }
+    const searchNames = new Map(names.map((p) => [p, counts.get(p) || 0]));
+    const frequent = [...names].sort((a, b) => searchNames.get(b) - searchNames.get(a) || a.localeCompare(b, 'zh'));
     page({
       barHtml: bar(backBtn, '穴位库'),
       html: `<form id="pointLibrary">
@@ -1228,7 +1373,7 @@ window.AcuUIFactory = function (api) {
     const choices = $('#pointChoices');
     const draw = () => {
       const q = query.value.trim();
-      const matches = q ? Acu.searchPoints(q, searchNames, names.length) : alphabetic;
+      const matches = q ? Acu.searchPoints(q, searchNames, names.length) : frequent;
       choices.innerHTML = matches.filter((p) => !markedOnly.checked || selected.has(p))
         .map((p) => `<label class="point-option"><input type="checkbox" name="point" value="${esc(p)}" ${selected.has(p) ? 'checked' : ''} /><span>${esc(p)}</span></label>`).join('')
         || '<p class="empty">没有找到穴位</p>';
@@ -1510,7 +1655,8 @@ window.AcuUIFactory = function (api) {
   // 点通知打开 App 时：直接到针灸页
   if (isApp()) {
     try {
-      Native.LN.addListener('localNotificationActionPerformed', () => {
+      Native.LN.addListener('localNotificationActionPerformed', ({ notification } = {}) => {
+        if (notification?.extra?.kind === 'remove') notificationBed = notification.extra.acu;
         history.replaceState({ d: 0 }, '', '#/acu');
         S.depth = 0;
         render();
