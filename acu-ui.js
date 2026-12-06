@@ -103,7 +103,7 @@ window.AcuUIFactory = function (api) {
   const removalVoice = (a) => {
     const name = a ? getPatient(a.patientId)?.name : '';
     const spokenName = speakNames() ? (name || '').trim().slice(0, 40) : '';
-    return `${spokenName ? spokenName + '，' : ''}还有一分半拔针`;
+    return `${spokenName}该拔针了`;
   };
   const skipManip = (a, al) => al.kind === 'manip' && (a.manipCancelled || al.n <= (a.manip || []).length);
   function wanted(now = Date.now()) {
