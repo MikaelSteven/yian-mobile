@@ -1166,6 +1166,7 @@ body.has-tabs #fab {
 #extendAcu input[type='radio'] { accent-color: var(--primary); }
 #extendAcuBtn { margin-top: 8px; }
 .acu-extension-preview { margin-top: 10px; }
+.removal-undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .point-library { margin-bottom: 76px; }
 .point-option {
   display: flex;

@@ -93,16 +93,28 @@ window.AcuUIFactory = function (api) {
   function alarmText(a, al) {
     const who = `${a.bed}号床 ${nameOf(a)}`;
     if (al.kind === 'manip') return { title: `行针：${who}`, body: `第 ${al.n} 次行针（已留针 ${al.n * Acu.statusOf(a, cfg()).interval} 分钟）` };
+    if (al.due) return { title: `该拔针了：${who}`, body: '已到计划拔针时间' };
     if (al.n === 0) return { title: `准备拔针：${who}`, body: `距计划拔针还有 1 分 30 秒。${a.manipCancelled ? '' : '可以开始最后一次行针。'}` };
     return { title: `还没拔针：${who}`, body: `已超时 ${al.n * 5} 分钟，请尽快拔针` };
   }
 
   // 应该响的闹钟（所有正在留针的人、还没到点的）
+  const dueAlarmIndex = 53;
+  const speakNames = () => S.db.settings?.acu?.speakNames !== false;
+  const removalVoice = (a) => {
+    const name = a ? getPatient(a.patientId)?.name : '';
+    return `${speakNames() ? (name || '').trim().slice(0, 40) : ''}该拔针了`;
+  };
   const skipManip = (a, al) => al.kind === 'manip' && (a.manipCancelled || al.n <= (a.manip || []).length);
   function wanted(now = Date.now()) {
     const out = [];
-    for (const a of activeList()) for (const al of Acu.alarmsOf(a, cfg())) {
-      if (al.at > now && !skipManip(a, al)) out.push({ a, al, id: Acu.notifId(a.id, al.idx) });
+    const settings = cfg();
+    for (const a of activeList()) {
+      const alarms = Acu.alarmsOf(a, settings);
+      if (isApp() && alarms.length) alarms.push({ idx: dueAlarmIndex, kind: 'remove', due: true, at: Acu.statusOf(a, settings).removeAt });
+      for (const al of alarms) {
+        if (al.at > now && !skipManip(a, al)) out.push({ a, al, id: Acu.notifId(a.id, al.idx) });
+      }
     }
     return out;
   }
@@ -138,6 +150,11 @@ window.AcuUIFactory = function (api) {
 
   const testIds = { manip: 999001, remove: 999002 };
   const channelId = (kind) => kind === 'manip' ? 'acu-manip2' : 'acu-remove2';
+  const voiceChannel = 'acu-removal-voice';
+  const voiceCancellations = new Set();
+  const retireVoice = (id) => {
+    if (isApp()) voiceCancellations.add(Acu.notifId(id, dueAlarmIndex));
+  };
   let nativeReconcile;
   async function reconcileNative() {
     try {
@@ -147,20 +164,23 @@ window.AcuUIFactory = function (api) {
       const pending = new Map(notifications.map((n) => [Number(n.id), n]));
       const list = wanted();
       const want = new Set(list.map((x) => x.id));
-      const cancel = [...pending.keys()].filter((id) => !want.has(id) && id !== testIds.manip && id !== testIds.remove).map((id) => ({ id }));
+      const retire = [...voiceCancellations];
+      const cancel = [...new Set([...pending.keys(), ...retire])].filter((id) => !want.has(id) && id !== testIds.manip && id !== testIds.remove).map((id) => ({ id }));
       if (cancel.length) await Native.LN.cancel({ notifications: cancel });
+      for (const id of retire) voiceCancellations.delete(id);
       if (p.notify !== 'granted') return;
 
       const add = [];
       for (const { a, al, id } of list) {
         const current = pending.get(id);
         const noFinalManip = al.kind === 'remove' && al.n === 0 && !!a.manipCancelled;
-        if (current?.extra?.alarmClock === exact && !!current.extra.noFinalManip === noFinalManip && Math.abs(new Date(current.schedule?.at).getTime() - al.at) < 1000) continue;
+        const voiceText = al.due ? removalVoice(a) : undefined;
+        if (current?.extra?.alarmClock === exact && !!current.extra.noFinalManip === noFinalManip && current.extra.voiceText === voiceText && Math.abs(new Date(current.schedule?.at).getTime() - al.at) < 1000) continue;
         if (al.at <= Date.now() || a.removingAt || skipManip(a, al)) continue;
         add.push({
-          id, ...alarmText(a, al), channelId: channelId(al.kind), sound: `${al.kind}.wav`,
+          id, ...alarmText(a, al), channelId: al.due ? voiceChannel : channelId(al.kind), sound: al.due ? 'due.wav' : `${al.kind}.wav`,
           schedule: { at: new Date(al.at), allowWhileIdle: true }, isExactNotification: exact,
-          smallIcon: 'ic_stat_acu', autoCancel: true, extra: { acu: a.id, kind: al.kind, alarmClock: exact, noFinalManip },
+          smallIcon: 'ic_stat_acu', autoCancel: true, extra: { acu: a.id, kind: al.kind, alarmClock: exact, noFinalManip, ...(al.due ? { voiceText, voiceAt: al.at } : {}) },
         });
       }
       if (add.length) await Native.LN.schedule({ notifications: add });
@@ -212,7 +232,9 @@ window.AcuUIFactory = function (api) {
     if (isApp()) {
       if (p.notify !== 'granted' || p.exact !== 'granted') return toast('请先允许通知和「闹钟和提醒」', 'warn');
       try {
-        await Native.LN.schedule({ notifications: [{ id: testIds[kind], title: kind === 'remove' ? '测试：拔针提醒' : '测试：行针提醒', body: '闹钟测试（10 秒）', channelId: channelId(kind), sound: `${kind}.wav`, schedule: { at: new Date(Date.now() + 10000), allowWhileIdle: true }, isExactMandatory: true, smallIcon: 'ic_stat_acu' }] });
+        const at = Date.now() + 10000;
+        const voice = kind === 'remove';
+        await Native.LN.schedule({ notifications: [{ id: testIds[kind], title: voice ? '测试：拔针提醒' : '测试：行针提醒', body: '闹钟测试（10 秒）', channelId: voice ? voiceChannel : channelId(kind), sound: voice ? 'due.wav' : 'manip.wav', schedule: { at: new Date(at), allowWhileIdle: true }, isExactNotification: true, smallIcon: 'ic_stat_acu', ...(voice ? { extra: { voiceText: removalVoice(), voiceAt: at } } : {}) }] });
         toast('10 秒后响铃，可以锁屏试试');
       } catch (e) {
         toast('未能设置测试闹钟', 'warn');
@@ -280,8 +302,12 @@ window.AcuUIFactory = function (api) {
     const list = acuList()
       .filter((a) => a.date === t && a.status !== 'active')
       .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    if (!list.length) return '';
-    return `<div class="count">今天已拔针（${list.length} 人）</div><div class="list">${list.map(rowHtml).join('')}</div>`;
+    const undo = [...recentRemovals].reverse().map(([id, entry]) => {
+      const current = getAcu(id);
+      if (!current || current.updatedAt !== entry.completedAt || Date.now() >= entry.expiresAt) return '';
+      return `<div class="card removal-undo"><b>${esc(nameOf(current))} 已拔针</b><button type="button" class="lbtn" data-act="acu-undo-removal" data-id="${esc(id)}">撤回拔针</button></div>`;
+    }).join('');
+    return undo + (list.length ? `<div class="count">今天已拔针（${list.length} 人）</div><div class="list">${list.map(rowHtml).join('')}</div>` : '');
   }
   function rowHtml(a) {
     return `<button class="vrow" data-act="acu-open" data-id="${esc(a.id)}">
@@ -917,6 +943,26 @@ window.AcuUIFactory = function (api) {
   const removalOpen = new Set();
   const removalChecks = new Map();
   const shownDeadlines = new Map();
+  const recentRemovals = new Map();
+  const undoDuration = 5 * 60000;
+  async function undoRemoval(id) {
+    const entry = recentRemovals.get(id);
+    if (!entry || Date.now() >= entry.expiresAt) return toast('这次拔针已过撤回时间', 'warn');
+    const ok = await commit(() => {
+      const current = getAcu(id);
+      if (!current || current.status !== 'done' || current.updatedAt !== entry.completedAt) throw new Error('记录已变化，请重新查看');
+      if (entry.bed > cfg().beds || onBed(Number(entry.bed))) throw new Error('原床位已不可用，暂时无法撤回');
+      const { completedAt, expiresAt, ...active } = entry;
+      Object.assign(current, active, { status: 'active', updatedAt: new Date().toISOString() });
+      const deadline = Acu.statusOf(current, cfg()).removeAt;
+      if (deadline <= Date.now()) shownDeadlines.set(id, deadline);
+    });
+    if (!ok) return;
+    recentRemovals.delete(id);
+    refresh();
+    if ((await reconcile()) === false) return toast('已撤回拔针，系统闹钟未更新', 'warn');
+    toast('已撤回拔针，恢复留针');
+  }
   let notificationBed;
   function maybeAutoRemoval() {
     if (!S.cfg || document.visibilityState !== 'visible' || removalOpen.size || $('#sheetRoot .sheet-mask')) return;
@@ -964,6 +1010,7 @@ window.AcuUIFactory = function (api) {
       a.updatedAt = new Date().toISOString();
     });
     if (!ok) return false;
+    if (at) retireVoice(id);
     refresh();
     if ((await reconcile()) === false) toast('系统闹钟未更新，请检查闹钟权限', 'warn');
     return true;
@@ -1082,7 +1129,7 @@ window.AcuUIFactory = function (api) {
           if (!done.size && !pauseOnCheck) closeChecklist('extend');
         });
         const upd = () => {
-          backBtn.textContent = done.size ? '稍后继续' : getAcu(id)?.removingAt ? '恢复计时' : '关闭';
+          backBtn.textContent = done.size ? '稍后继续' : getAcu(id)?.removingAt ? '撤回拔针' : '关闭';
           extend.hidden = !!done.size || !!pauseOnCheck;
           okBtn.disabled = done.size < pts.length;
           okBtn.textContent = done.size < pts.length ? `还有 ${pts.length - done.size} 个没核对` : '确认已全部拔针';
@@ -1121,19 +1168,32 @@ window.AcuUIFactory = function (api) {
       }
       return;
     }
-    if (v === 'leave' && !done.size && getAcu(id)?.removingAt && await setRemoving(id, null)) removalChecks.delete(id);
+    if (v === 'leave' && !done.size && getAcu(id)?.removingAt && await setRemoving(id, null)) {
+      removalChecks.delete(id);
+      toast('已撤回拔针，恢复计时');
+    }
     if (v !== 'ok') return;
     const feel = ($('#rFeel', body) || {}).value || '';
     const now = new Date().toISOString();
+    let snapshot;
     const ok = await commit((db) => {
       const x = db.acu.find((q) => q.id === id);
       if (!Acu.isActive(x)) throw new Error('这条记录已结束留针');
+      const { bed, startAt, durationMin, intervalMin, plannedRemoveAt, manipCancelled, manip } = x;
+      snapshot = { bed, startAt, durationMin, intervalMin, plannedRemoveAt, manipCancelled, manip, completedAt: now, expiresAt: Date.now() + undoDuration };
       Object.assign(x, { status: 'done', date: x.date || Acu.todayStr(new Date(x.startAt || now)), bed: null, startAt: null, endAt: null, manip: [], feeling: feel.trim(), updatedAt: now });
       delete x.manipCancelled;
       delete x.removingAt;
       delete x.plannedRemoveAt;
     });
     if (!ok) return;
+    recentRemovals.set(id, snapshot);
+    setTimeout(() => {
+      if (recentRemovals.get(id) !== snapshot) return;
+      recentRemovals.delete(id);
+      refresh();
+    }, undoDuration);
+    retireVoice(id);
     removalChecks.delete(id);
     shownDeadlines.delete(id);
     await reconcile();
@@ -1338,7 +1398,8 @@ window.AcuUIFactory = function (api) {
       <button class="btn block" data-act="acu-groups">保存穴组</button>
       <label class="field" style="margin-top:8px"><span>自定义穴位（书上没有的穴位、常刺血的部位，一行一个。别名：间谷=间骨；平时刺血的：脚刺痛处（刺血））</span><textarea id="custText" rows="4" style="width:100%;padding:8px;border:1px solid var(--line-2);border-radius:8px;font-size:15px">${esc(Acu.customText(useCustom()))}</textarea></label>
       <button class="btn block" data-act="acu-custom">保存自定义穴位</button>
-      <div class="two"><button class="btn" data-act="acu-test" data-k="manip">试听行针铃</button><button class="btn" data-act="acu-test" data-k="remove">试听拔针铃</button></div>
+      ${isApp() ? `<div class="kv"><b>拔针语音播报</b><button type="button" class="lbtn" data-act="acu-voice-names">${speakNames() ? '播报姓名' : '只播报该拔针了'}</button></div>` : ''}
+      <div class="two"><button class="btn" data-act="acu-test" data-k="manip">试听行针铃</button><button class="btn" data-act="acu-test" data-k="remove">${isApp() ? '试听拔针语音' : '试听拔针铃'}</button></div>
       <p class="hint">床位排布：右上 1、右下 2、左上 3、左下 4，加的床位继续往左排。改了留针时长只影响之后开始的人。</p>
     </div>`;
   }
@@ -1543,8 +1604,14 @@ window.AcuUIFactory = function (api) {
       bedSheet(el.dataset.id);
     },
     'acu-copy': async () => {
-      const text = (S.acuDraft?.points || []).map(Acu.canonPoint).join('、');
-      if (!text) return toast('还没有穴位可复制', 'warn');
+      const draft = S.acuDraft;
+      const pending = $('#ptIn')?.value;
+      const points = (draft?.points || []).map(Acu.canonPoint);
+      for (const point of Acu.expandGroups(Acu.splitPoints(pending), groups())) Acu.addPoint(points, Acu.canonPoint(point));
+      if (!points.length) return toast('还没有穴位可复制', 'warn');
+      const name = getPatient(draft.patientId)?.name || draft.newName;
+      if (!name) return toast('请先选患者', 'warn');
+      const text = `${name}：${points.join('，')}`;
       try {
         await navigator.clipboard.writeText(text);
         toast('穴位已复制');
@@ -1553,6 +1620,16 @@ window.AcuUIFactory = function (api) {
       }
     },
     'acu-toggle-manip': (el) => toggleManip(el.dataset.id),
+    'acu-undo-removal': (el) => undoRemoval(el.dataset.id),
+    'acu-voice-names': async () => {
+      const enabled = !speakNames();
+      const ok = await commit((db) => {
+        db.settings.acu = { ...db.settings.acu, speakNames: enabled };
+      });
+      if (!ok) return;
+      render({ keep: true });
+      await reconcile();
+    },
     'acu-remove': (el) => removeFlow(el.dataset.id),
     'acu-open': (el) => go('/acu/e/' + encodeURIComponent(el.dataset.id)),
     'acu-all': () => go('/acu/all'),
