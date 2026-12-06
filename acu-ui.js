@@ -93,17 +93,17 @@ window.AcuUIFactory = function (api) {
   function alarmText(a, al) {
     const who = `${a.bed}号床 ${nameOf(a)}`;
     if (al.kind === 'manip') return { title: `行针：${who}`, body: `第 ${al.n} 次行针（已留针 ${al.n * Acu.statusOf(a, cfg()).interval} 分钟）` };
-    if (al.due) return { title: `该拔针了：${who}`, body: '已到计划拔针时间' };
     if (al.n === 0) return { title: `准备拔针：${who}`, body: `距计划拔针还有 1 分 30 秒。${a.manipCancelled ? '' : '可以开始最后一次行针。'}` };
     return { title: `还没拔针：${who}`, body: `已超时 ${al.n * 5} 分钟，请尽快拔针` };
   }
 
   // 应该响的闹钟（所有正在留针的人、还没到点的）
-  const dueAlarmIndex = 53;
+  const prepareKey = 50; // 与 Acu.alarmsOf 中提前 90 秒的通知编号一致。
   const speakNames = () => S.db.settings?.acu?.speakNames !== false;
   const removalVoice = (a) => {
     const name = a ? getPatient(a.patientId)?.name : '';
-    return `${speakNames() ? (name || '').trim().slice(0, 40) : ''}该拔针了`;
+    const spokenName = speakNames() ? (name || '').trim().slice(0, 40) : '';
+    return `${spokenName ? spokenName + '，' : ''}还有一分半拔针`;
   };
   const skipManip = (a, al) => al.kind === 'manip' && (a.manipCancelled || al.n <= (a.manip || []).length);
   function wanted(now = Date.now()) {
@@ -111,7 +111,6 @@ window.AcuUIFactory = function (api) {
     const settings = cfg();
     for (const a of activeList()) {
       const alarms = Acu.alarmsOf(a, settings);
-      if (isApp() && alarms.length) alarms.push({ idx: dueAlarmIndex, kind: 'remove', due: true, at: Acu.statusOf(a, settings).removeAt });
       for (const al of alarms) {
         if (al.at > now && !skipManip(a, al)) out.push({ a, al, id: Acu.notifId(a.id, al.idx) });
       }
@@ -153,7 +152,7 @@ window.AcuUIFactory = function (api) {
   const voiceChannel = 'acu-removal-voice';
   const voiceCancellations = new Set();
   const retireVoice = (id) => {
-    if (isApp()) voiceCancellations.add(Acu.notifId(id, dueAlarmIndex));
+    if (isApp()) voiceCancellations.add(Acu.notifId(id, prepareKey));
   };
   let nativeReconcile;
   async function reconcileNative() {
@@ -173,14 +172,15 @@ window.AcuUIFactory = function (api) {
       const add = [];
       for (const { a, al, id } of list) {
         const current = pending.get(id);
-        const noFinalManip = al.kind === 'remove' && al.n === 0 && !!a.manipCancelled;
-        const voiceText = al.due ? removalVoice(a) : undefined;
+        const voice = al.idx === prepareKey;
+        const noFinalManip = voice && !!a.manipCancelled;
+        const voiceText = voice ? removalVoice(a) : undefined;
         if (current?.extra?.alarmClock === exact && !!current.extra.noFinalManip === noFinalManip && current.extra.voiceText === voiceText && Math.abs(new Date(current.schedule?.at).getTime() - al.at) < 1000) continue;
         if (al.at <= Date.now() || a.removingAt || skipManip(a, al)) continue;
         add.push({
-          id, ...alarmText(a, al), channelId: al.due ? voiceChannel : channelId(al.kind), sound: al.due ? 'due.wav' : `${al.kind}.wav`,
+          id, ...alarmText(a, al), channelId: voice ? voiceChannel : channelId(al.kind), sound: voice ? 'due.wav' : `${al.kind}.wav`,
           schedule: { at: new Date(al.at), allowWhileIdle: true }, isExactNotification: exact,
-          smallIcon: 'ic_stat_acu', autoCancel: true, extra: { acu: a.id, kind: al.kind, alarmClock: exact, noFinalManip, ...(al.due ? { voiceText, voiceAt: al.at } : {}) },
+          smallIcon: 'ic_stat_acu', autoCancel: true, extra: { acu: a.id, kind: al.kind, alarmClock: exact, noFinalManip, ...(voice ? { voiceText, voiceAt: al.at } : {}) },
         });
       }
       if (add.length) await Native.LN.schedule({ notifications: add });
@@ -314,6 +314,7 @@ window.AcuUIFactory = function (api) {
       <div class="h"><b>${esc(nameOf(a))}</b><span style="color:var(--muted)">${esc(a.date || '日期不详')}${Acu.isActive(a) && a.bed ? ` · ${a.bed}号床` : ''}</span>${Acu.isActive(a) ? '<span class="tag">留针中</span>' : ''}</div>
       ${a.symptoms ? `<div class="c">${esc(a.symptoms)}</div>` : ''}
       <div class="r">${esc(ptsLine(a.points)) || '（未写穴位）'}</div>
+      ${a.needlingFeeling ? `<div class="r">扎针感觉：${esc(a.needlingFeeling)}</div>` : ''}
       ${a.feeling ? `<div class="r" style="color:var(--green)">针后：${esc(a.feeling)}</div>` : ''}
     </button>`;
   }
@@ -763,7 +764,7 @@ window.AcuUIFactory = function (api) {
       <div class="card"><h3>症状 <small>选填</small></h3><textarea id="aSym" rows="2" placeholder="这次哪里不舒服">${esc(d.symptoms || '')}</textarea></div>
       ${
         isNew
-          ? `<p class="hint" style="margin:0 4px 90px">拔针前 1 分 30 秒响铃。${c.interval ? `留针期间每 ${c.interval} 分钟提醒行针。` : ''}</p>`
+          ? `<p class="hint" style="margin:0 4px 90px">拔针前 1 分 30 秒${isApp() ? '语音提醒' : '响铃'}。${c.interval ? `留针期间每 ${c.interval} 分钟提醒行针。` : ''}</p>`
           : `<div class="card"><h3>针后感觉 <small>选填</small></h3><textarea id="aFeel" rows="2">${esc(d.feeling || '')}</textarea></div>
         <div class="card"><h3>时间</h3>
           <label class="field"><span>日期</span><input type="date" id="aDate" value="${esc(d.date || '')}" /></label>
@@ -1205,22 +1206,38 @@ window.AcuUIFactory = function (api) {
     } else refresh();
   }
 
-  async function bedSheet(id) {
+  async function bedSheet(id, draftFeeling) {
     const a = getAcu(id);
     if (!Acu.isActive(a)) return;
     if (a.removingAt) return removeFlow(id);
     const st = Acu.statusOf(a, cfg());
+    const savedFeeling = a.needlingFeeling || '';
+    const body = document.createElement('div');
+    body.innerHTML = `<div class="kv"><b>开始</b><span>${hhmm(a.startAt)}（已留 ${mins(st.elapsed)} 分）</span></div>
+      <div class="kv"><b>拔针</b><span>${hhmm(new Date(st.removeAt).toISOString())} ${countdownHtml(st.removeAt)}</span></div>
+      <div class="kv"><b>穴位</b><span>${esc(ptsLine(a.points)) || '—'}</span></div>
+      ${a.symptoms ? `<div class="kv"><b>症状</b><span>${esc(a.symptoms)}</span></div>` : ''}
+      <label class="field"><span>扎针感觉（选填，关闭时保存）</span><textarea rows="2">${esc(draftFeeling ?? savedFeeling)}</textarea></label>`;
     const v = await sheet({
       title: `${a.bed}号床 · ${nameOf(a)}`,
-      body: `<div class="kv"><b>开始</b><span>${hhmm(a.startAt)}（已留 ${mins(st.elapsed)} 分）</span></div>
-        <div class="kv"><b>拔针</b><span>${hhmm(new Date(st.removeAt).toISOString())} ${countdownHtml(st.removeAt)}</span></div>
-        <div class="kv"><b>穴位</b><span>${esc(ptsLine(a.points)) || '—'}</span></div>
-        ${a.symptoms ? `<div class="kv"><b>症状</b><span>${esc(a.symptoms)}</span></div>` : ''}`,
+      body,
       buttons: [
         { text: '修改', value: 'edit' },
         { text: '拔针', value: 'remove', primary: true },
       ],
     });
+    const feeling = $('textarea', body).value.trim();
+    if (feeling !== savedFeeling) {
+      const ok = await commit(() => {
+        const current = getAcu(id);
+        if (!current) throw new Error('没有找到这次扎针记录');
+        current.needlingFeeling = feeling;
+        current.updatedAt = new Date().toISOString();
+      });
+      if (!ok) return bedSheet(id, feeling);
+      refresh();
+      toast('已保存扎针感觉');
+    }
     if (v === 'edit') go('/acu/e/' + encodeURIComponent(id));
     else if (v === 'remove') removeFlow(id);
   }
@@ -1398,7 +1415,7 @@ window.AcuUIFactory = function (api) {
       <button class="btn block" data-act="acu-groups">保存穴组</button>
       <label class="field" style="margin-top:8px"><span>自定义穴位（书上没有的穴位、常刺血的部位，一行一个。别名：间谷=间骨；平时刺血的：脚刺痛处（刺血））</span><textarea id="custText" rows="4" style="width:100%;padding:8px;border:1px solid var(--line-2);border-radius:8px;font-size:15px">${esc(Acu.customText(useCustom()))}</textarea></label>
       <button class="btn block" data-act="acu-custom">保存自定义穴位</button>
-      ${isApp() ? `<div class="kv"><b>拔针语音播报</b><button type="button" class="lbtn" data-act="acu-voice-names">${speakNames() ? '播报姓名' : '只播报该拔针了'}</button></div>` : ''}
+      ${isApp() ? `<div class="kv"><b>拔针语音播报</b><button type="button" class="lbtn" data-act="acu-voice-names">${speakNames() ? '播报姓名' : '不播报姓名'}</button></div>` : ''}
       <div class="two"><button class="btn" data-act="acu-test" data-k="manip">试听行针铃</button><button class="btn" data-act="acu-test" data-k="remove">${isApp() ? '试听拔针语音' : '试听拔针铃'}</button></div>
       <p class="hint">床位排布：右上 1、右下 2、左上 3、左下 4，加的床位继续往左排。改了留针时长只影响之后开始的人。</p>
     </div>`;
