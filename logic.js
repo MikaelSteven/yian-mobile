@@ -170,6 +170,29 @@
     return a === '' ? '' : `${a}岁`;
   }
 
+  function ageTextDetailed(p, ref = new Date()) {
+    const a = ageOf(p, ref);
+    if (a === '') return '';
+    if (!p.birth || a >= 18 || !/^\d{4}-\d{2}-\d{2}$/.test(p.birth)) return `${a}岁`;
+    const birth = new Date(`${p.birth}T00:00:00Z`);
+    if (isNaN(birth) || birth.toISOString().slice(0, 10) !== p.birth || todayStr(ref) < p.birth) return `${a}岁`;
+    const year = ref.getFullYear();
+    const month = ref.getMonth();
+    const day = ref.getDate();
+    const birthday = birth.getUTCDate();
+    let months = (year - birth.getUTCFullYear()) * 12 + month - birth.getUTCMonth();
+    const monthEnd = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    if (day < Math.min(birthday, monthEnd)) months--;
+    const years = Math.floor(months / 12);
+    if (years >= 18) return `${years}岁`;
+    if (years >= 1) return `${years}岁${months % 12}个月`;
+    const anchorMonth = birth.getUTCMonth() + months;
+    const anchorEnd = new Date(Date.UTC(birth.getUTCFullYear(), anchorMonth + 1, 0)).getUTCDate();
+    const anchor = Date.UTC(birth.getUTCFullYear(), anchorMonth, Math.min(birthday, anchorEnd));
+    const days = (Date.UTC(year, month, day) - anchor) / 86400000;
+    return `${months}个月${days}天`;
+  }
+
   // 患者搜索：姓名、拼音首字母、全拼开头、电话
   function matchPatient(p, query) {
     const q = String(query || '').trim().toLowerCase();
@@ -1014,6 +1037,7 @@
     buildEvolution,
     ageOf,
     ageText,
+    ageTextDetailed,
     matchPatient,
     visitLabel,
     shortVisitLabel,

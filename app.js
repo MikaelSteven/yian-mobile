@@ -4,7 +4,7 @@
 // ============================================================
 (function () {
   'use strict';
-  const VERSION = '0.6.15';
+  const VERSION = '0.6.16';
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -611,7 +611,7 @@
   function herbCellHtml(h) {
     const m = (h && h.method) || '';
     const dose = Logic.doseInputText(h);
-    return `<div class="hcell${isLongName(h && h.name) ? ' long' : ''}${isBigDose(dose) ? ' bigd' : ''}" data-method="${esc(m)}">
+    return `<div class="hcell${isLongName(h && h.name) ? ' long' : ''}${isBigDose(dose) ? ' bigd' : ''}" data-method="${esc(m)}"${h?.marked ? ' data-marked="true"' : ''}>
       <input class="h-name" list="herbList" value="${esc((h && h.name) || '')}" placeholder="药名" autocomplete="off" autocapitalize="off" spellcheck="false" />
       <input class="h-dose" value="${esc(dose)}" inputmode="decimal" placeholder="克" autocomplete="off" /><button type="button" class="h-unit" data-act="herb-opts" aria-label="煎法或删除这味药">${esc(unitLabel(dose))}</button><span class="h-tag">${esc(m)}</span></div>`;
   }
@@ -773,9 +773,11 @@
   function collectHerbs() {
     return $$('#herbs .hcell')
       .map((c) => {
-        const name = $('.h-name', c).value.trim();
+        const input = $('.h-name', c);
+        const name = input.value.trim();
         const pd = Logic.parseDose($('.h-dose', c).value);
-        return { name, dose: pd.dose, unit: pd.unit, method: c.dataset.method || '' };
+        const marked = c.dataset.marked === 'true' && input.defaultValue.trim() === name;
+        return { name, dose: pd.dose, unit: pd.unit, method: c.dataset.method || '', ...(marked ? { marked: true } : {}) };
       })
       .filter((h) => h.name);
   }

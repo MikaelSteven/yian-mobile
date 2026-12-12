@@ -695,7 +695,7 @@ window.AcuUIFactory = function (api) {
     for (const v of S.db.visits) if (!v.deletedAt) recent.set(v.patientId, Math.max(recent.get(v.patientId) || 0, Date.parse(v.date) || 0));
     const busy = new Set(activeList().map((a) => a.patientId));
     list.sort((a, b) => (recent.get(b.id) || 0) - (recent.get(a.id) || 0));
-    list = list.slice(0, 8);
+    if (!q) list = list.slice(0, 8);
     const exact = q && patientsActive().some((p) => p.name === q);
     return (
       list.map((p) => `<button type="button" class="prow" data-act="acu-pick" data-id="${esc(p.id)}"><span class="avatar ${p.gender === '男' ? 'm' : p.gender === '女' ? 'f' : ''}">${esc((p.name || '?').slice(0, 1))}</span><b>${esc(p.name)}</b><small>${esc([p.gender, Logic.ageText(p)].filter(Boolean).join(' '))}${busy.has(p.id) ? ' · 正在留针' : ''}</small></button>`).join('') +
@@ -1628,7 +1628,10 @@ window.AcuUIFactory = function (api) {
       if (!points.length) return toast('还没有穴位可复制', 'warn');
       const name = getPatient(draft.patientId)?.name || draft.newName;
       if (!name) return toast('请先选患者', 'warn');
-      const text = `${name}：${points.join('，')}`;
+      const date = $('#aDate')?.value || (draft.id ? draft.date : Acu.todayStr());
+      const [, month, day] = /^(?:\d{4})-(\d{2})-(\d{2})$/.exec(date || '') || [];
+      const shortDate = month && day ? `${Number(month)}.${Number(day)}` : '';
+      const text = `${name}${shortDate}：${points.join('，')}`;
       try {
         await navigator.clipboard.writeText(text);
         toast('穴位已复制');
@@ -1689,15 +1692,12 @@ window.AcuUIFactory = function (api) {
     },
     'acu-last': () => {
       const d = S.acuDraft;
-      readForm(d);
       const last = acuOf(d.patientId).find((a) => a.id !== d.id && (a.points || []).length);
       if (!last) return;
-      for (const p of last.points) {
-        if (d.points.includes(p)) continue;
-        d.points.push(p);
-        const mark = pointMark(last, p);
-        if (mark !== undefined) d.pointMarks = { ...d.pointMarks, [Acu.canonPoint(p)]: mark };
-      }
+      readForm(d);
+      d.points = [];
+      for (const p of last.points) Acu.addPoint(d.points, Acu.canonPoint(p));
+      d.pointMarks = savedMarks({ points: d.points, pointMarks: last.pointMarks });
       if (!d.symptoms && last.symptoms) d.symptoms = last.symptoms;
       if (d.id) S.dirty = true;
       viewForm(d.id, d.bed);
