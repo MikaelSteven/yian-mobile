@@ -4,7 +4,7 @@
 // ============================================================
 (function () {
   'use strict';
-  const VERSION = '0.6.16';
+  const VERSION = '0.6.17';
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -597,6 +597,7 @@
   }
   const defDoses = () => (S.db.settings && S.db.settings.defaultDoses) || '7';
   const defUsage = () => (S.db.settings && S.db.settings.defaultUsage) || '水煎服，日一剂，早中晚饭后半小时';
+  const autoRxValues = new WeakMap();
 
   const fieldHtml = (d, f) =>
     `<label class="field"><span>${f.label}</span>${f.ta ? `<textarea data-field="${f.key}" rows="2">${esc(d[f.key] || '')}</textarea>` : `<input type="text" data-field="${f.key}" value="${esc(d[f.key] || '')}" />`}</label>`;
@@ -704,7 +705,11 @@
     autoGrow();
     updateRxInfo();
     const form = $('#vform');
+    if (!d.id) {
+      for (const field of $$('[data-rx]', form)) autoRxValues.set(field, field.value);
+    }
     form.addEventListener('input', (e) => {
+      autoRxValues.delete(e.target);
       if (e.target.matches('.h-name,.h-dose')) {
         ensureBlankCell(); // 在最后的空位里开始写，就自动再留一个空位
         refreshCellUnit(e.target.closest('.hcell'));
@@ -1160,6 +1165,17 @@
       if (!prev || !(prev.rx && (prev.rx.herbs || []).length)) return toast('没有找到上一次的处方', 'warn');
       setHerbs(clone(prev.rx.herbs));
       if (!d.rx.name) $('[data-rx=name]').value = prev.rx.name || '';
+      // 仅替换新建时的默认值或之前自动带入的值，保留手填内容和已保存医案的原值。
+      if (!d.id) {
+        for (const key of ['doses', 'usage']) {
+          const field = $(`[data-rx="${key}"]`);
+          const value = String(prev.rx[key] ?? '').trim();
+          if (value && field.value === autoRxValues.get(field)) {
+            field.value = value;
+            autoRxValues.set(field, field.value);
+          }
+        }
+      }
       toast('已带入 ' + prev.date + ' 的处方');
     },
     'copy-prev-case': () => {
