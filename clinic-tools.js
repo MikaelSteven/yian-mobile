@@ -30,7 +30,7 @@ window.ClinicTools = function (api) {
       <div class="h"><b>${esc(patient.name)}</b><span>${esc((acu || visit).date || '日期不详')}</span>${acu ? '<span class="tag">针灸</span>' : visit.star ? '<span class="tag">已收藏</span>' : ''}</div>
       ${sub ? `<div class="c">${esc(sub)}</div>` : ''}
       ${hits.map((h) => `<div class="r"><span>${esc(h.label)} </span>${highlight(h.text, term)}</div>`).join('')}
-      ${reasons.length ? `<div class="r">${esc(reasons.join(' · '))}</div><div class="c">${esc(visit.chief || '')}</div><div class="r">${esc(Logic.rxLine(rx))}</div>` : ''}
+      ${reasons.length ? `<div class="r">${esc(reasons.join(' · '))}</div><div class="c">${esc(visit.chief || '')}</div>${Logic.prescriptions(visit).map((r, i, all) => `<div class="r">${all.length > 1 ? esc(Logic.rxLabel(r, i)) + '<br>' : ''}${esc(Logic.rxLine(r))}</div>`).join('')}` : ''}
     </button>`;
   }
 
@@ -104,20 +104,23 @@ window.ClinicTools = function (api) {
     if (visits.length < 2) return show('compare', `<div class="card"><h3>${esc(p.name)}</h3><p class="hint">已有 ${visits.length} 次就诊记录，再记录 ${2 - visits.length} 次即可对比。</p></div>`);
     const selected = visits.find((v) => v.id === vid) || visits.at(-1);
     const first = visits[visits.indexOf(selected) - 1] || visits[1];
+    const slots = Logic.rxSlots(visits);
     show('compare', `<div class="card"><h3>${esc(p.name)}</h3>
       <div class="tool-actions"><button class="lbtn on" id="toolPair" aria-pressed="true">两次对比</button><button class="lbtn" id="toolEvolution" aria-pressed="false">处方演变</button></div>
       <div id="toolCompareSelection" class="two">${field('基准就诊', `<select id="toolCompareA">${visitOptions(visits, first.id)}</select>`)}${field('对比就诊', `<select id="toolCompareB">${visitOptions(visits, selected.id)}</select>`)}</div>
+      ${slots.length > 1 ? field('按方序对比', `<select id="toolRxSlot">${slots.map(i => opt(i, '方' + (i + 1), 0)).join('')}</select>`) : ''}
     </div><div id="toolCompareResult"></div>`);
     const update = () => {
       const box = $('#toolCompareResult');
+      const slot = Number($('#toolRxSlot')?.value || 0);
       if ($('#toolEvolution').getAttribute('aria-pressed') === 'true') {
-        const evolution = Logic.buildEvolution(visits);
+        const evolution = Logic.buildEvolution(Logic.rxSeries(visits, slot));
         box.innerHTML = `<div class="card tool-scroll"><table class="tool-table"><thead><tr><th>药名</th>${visits.map((v) => `<th><button class="lbtn" data-act="open-v" data-id="${esc(v.id)}">${esc(v.date || '日期不详')}</button></th>`).join('')}</tr></thead><tbody>${evolution.rows.map((row) => `<tr><th>${esc(row.name)}</th>${row.cells.map((c) => `<td class="${c.status}">${esc(c.herb ? dose(c.herb) : c.status === 'removed' ? '去掉' : '—')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
         return;
       }
-      const a = getVisit($('#toolCompareA').value);
-      const b = getVisit($('#toolCompareB').value);
+      const [a, b] = Logic.rxSeries([getVisit($('#toolCompareA').value), getVisit($('#toolCompareB').value)], slot);
       if (!a || !b || a.id === b.id) { box.innerHTML = empty('请选择两次不同的就诊'); return; }
+      if (slot && (!a.rx.herbs?.length || !b.rx.herbs?.length)) { box.innerHTML = empty('所选就诊缺少方' + (slot + 1)); return; }
       const diff = Logic.diffRx(a.rx?.herbs, b.rx?.herbs);
       const lines = (rows, key) => rows.map((x) => `<tr class="${x.status}"><th>${esc(x.herb.name)}</th><td>${esc(dose(x.prev || (key === 'removed' ? x.herb : null)))}</td><td>${esc(dose(key === 'removed' ? null : x.herb))}</td><td>${({ added: '新增', removed: '去掉', changed: '调整', same: '不变' })[x.status]}</td></tr>`).join('');
       box.innerHTML = `<div class="card"><div class="two tool-rx-pair">${[a, b].map((v) => `<div><b>${esc(v.rx?.name || '未写方名')}</b><div class="r">${esc(v.chief || '')}</div><div class="r">${esc([v.tcmDx, v.pattern, v.rx?.doses && `${v.rx.doses} 剂`, v.rx?.usage].filter(Boolean).join(' · '))}</div><button class="lbtn" data-act="open-v" data-id="${esc(v.id)}">查看医案</button></div>`).join('')}</div>
@@ -132,6 +135,7 @@ window.ClinicTools = function (api) {
       update();
     });
     $('#toolCompareSelection').addEventListener('change', update);
+    $('#toolRxSlot')?.addEventListener('change', update);
     update();
   }
 
@@ -292,14 +296,18 @@ window.ClinicTools = function (api) {
       });
     } });
     if (!t || !$('#vform')) return;
-    const d = collectDraft();
+    const rx = api.currentRx(collectDraft());
     let mode = 'replace';
-    if (d.rx.herbs.length) mode = await sheet({ title: t.name, body: `<p>${esc(Logic.rxLine(t))}</p>`, buttons: [{ text: '取消', value: null }, { text: '追加药味', value: 'append' }, { text: '替换处方', value: 'replace', primary: true }] });
+    if (rx.herbs.length) mode = await sheet({ title: t.name, body: `<p>${esc(Logic.rxLine(t))}</p>`, buttons: [{ text: '取消', value: null }, { text: '追加药味', value: 'append' }, { text: '替换处方', value: 'replace', primary: true }] });
     if (!mode || !$('#vform')) return;
     if (mode === 'replace') {
-      for (const key of ['name', 'doses', 'usage']) $(`[data-rx="${key}"]`).value = t[key] || '';
+      for (const key of ['name', 'doses', 'usage']) {
+        const input = $(`[data-rx="${key}"]`);
+        input.value = t[key] || '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       setHerbs(t.herbs || []);
-    } else setHerbs(d.rx.herbs.concat((t.herbs || []).filter((h) => !d.rx.herbs.some((x) => x.name === h.name))));
+    } else setHerbs(rx.herbs.concat((t.herbs || []).filter((h) => !rx.herbs.some((x) => x.name === h.name))));
     toast('已套用协定方');
   }
 
@@ -358,7 +366,7 @@ window.ClinicTools = function (api) {
     'stats-search': (el) => { search = { ...blankSearch(), q: el.dataset.q, field: el.dataset.field, from: stats.from, to: stats.to }; go('/search'); },
     'stats-export': exportStats,
     'template-edit': (el) => editTemplate(S.db.templates.find((t) => t.id === el.dataset.id)),
-    'save-template': () => editTemplate(null, clone(collectDraft().rx)),
+    'save-template': () => editTemplate(null, clone(api.currentRx(collectDraft()))),
     'pick-template': pickTemplate,
     'trash-restore': (el) => trashChange('restore', el.dataset.kind, el.dataset.id),
     'trash-purge': (el) => trashChange('purge', el.dataset.kind, el.dataset.id),

@@ -4,7 +4,7 @@
 // ============================================================
 (function () {
   'use strict';
-  const VERSION = '0.6.17';
+  const VERSION = '0.6.18';
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -477,7 +477,9 @@
                   ({ v, i }) => `<button class="vrow" data-act="open-v" data-id="${esc(v.id)}">
               <div class="h"><b>${esc(v.date)}</b><span style="color:var(--muted)">${esc(Logic.shortVisitLabel(i))}</span>${(v.photos || []).length ? `<span class="tag">照片 ${v.photos.length}</span>` : ''}</div>
               <div class="c">${esc(v.chief || v.pattern || '（未写主诉）')}</div>
-              ${rxSummary(v.rx) ? `<div class="r">${esc((v.rx.name ? v.rx.name + '：' : '') + rxSummary(v.rx))}</div>` : ''}
+              ${Logic.prescriptions(v).map((rx, i, list) => list.length > 1
+                ? `<div class="r">${esc(Logic.rxLabel(rx, i))}<br>${esc(rxSummary(rx))}</div>`
+                : rxSummary(rx) ? `<div class="r">${esc((rx.name ? rx.name + '：' : '') + rxSummary(rx))}</div>` : '').join('')}
             </button>`
                 )
                 .join('')}</div>`
@@ -597,7 +599,29 @@
   }
   const defDoses = () => (S.db.settings && S.db.settings.defaultDoses) || '7';
   const defUsage = () => (S.db.settings && S.db.settings.defaultUsage) || '水煎服，日一剂，早中晚饭后半小时';
-  const autoRxValues = new WeakMap();
+  const manualRxFields = new WeakMap();
+  const tabs = createRxTabs({
+    mobile: true, draft: () => S.draft, read: collectDraft, dirty: markDirty,
+    confirm: confirmSheet, dialog: sheet, toast,
+    write(herbs) {
+      $('#herbs').innerHTML = herbCellsHtml(herbs);
+      updateRxInfo();
+    },
+    copyAll: (list) => copyRxText(list.map((rx, i) => `【方${i + 1}】${formatRxText(rx)}`).join('\n\n')),
+  });
+
+  function formatRxText(rx) {
+    return (rx.name ? rx.name + '\n' : '') + Logic.rxLine(rx).replace(/、/g, '　') + (rx.doses ? `\n共 ${rx.doses} 剂` : '') + (rx.usage ? '，' + rx.usage : '');
+  }
+
+  async function copyRxText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('方药已复制');
+    } catch (e) {
+      await sheet({ title: '长按复制', body: `<p class="rx-text">${esc(text)}</p>`, buttons: [{ text: '好', value: true, primary: true }] });
+    }
+  }
 
   const fieldHtml = (d, f) =>
     `<label class="field"><span>${f.label}</span>${f.ta ? `<textarea data-field="${f.key}" rows="2">${esc(d[f.key] || '')}</textarea>` : `<input type="text" data-field="${f.key}" value="${esc(d[f.key] || '')}" />`}</label>`;
@@ -675,7 +699,8 @@
           <div class="linkbar"><button type="button" class="lbtn" data-act="copy-prev-case">带入上次病历</button>${v ? `<button type="button" class="lbtn" data-act="similar" data-id="${esc(v.id)}">相似医案</button><button type="button" class="lbtn" data-act="compare" data-pid="${esc(pid)}" data-id="${esc(v.id)}">处方对比</button><button type="button" class="lbtn${d.star ? ' on' : ''}" data-act="star-v" aria-pressed="${!!d.star}">${d.star ? '已收藏' : '收藏'}</button>` : ''}</div>
         </div>
         <div class="card">
-          <h3>中药处方</h3>
+          <h3>中药处方　<span id="rxAddHere"></span></h3>
+          <div class="linkbar" id="rxTabs"></div>
           <label class="field" style="margin-top:0"><span>方名</span><input type="text" data-rx="name" value="${esc(d.rx.name || '')}" /></label>
           <div class="linkbar">
             <button type="button" class="lbtn" data-act="copy-prev-rx">带入上次处方</button>
@@ -705,11 +730,16 @@
     autoGrow();
     updateRxInfo();
     const form = $('#vform');
-    if (!d.id) {
-      for (const field of $$('[data-rx]', form)) autoRxValues.set(field, field.value);
-    }
+    tabs.render();
     form.addEventListener('input', (e) => {
-      autoRxValues.delete(e.target);
+      const key = e.target.dataset.rx;
+      if (key) {
+        const rx = tabs.current(d);
+        if (!manualRxFields.has(rx)) manualRxFields.set(rx, new Set());
+        manualRxFields.get(rx).add(key);
+        rx[key] = e.target.value;
+        if (d.extraRx && (key === 'name' || key === 'usage')) tabs.render();
+      }
       if (e.target.matches('.h-name,.h-dose')) {
         ensureBlankCell(); // 在最后的空位里开始写，就自动再留一个空位
         refreshCellUnit(e.target.closest('.hcell'));
@@ -762,6 +792,8 @@
   }
 
   function fillTypicalDose(nameEl) {
+    // 多方可能分属内服和外用，不能把历史常用量自动填到另一方。
+    if (S.draft?.extraRx?.length) return;
     const cell = nameEl.closest('.hcell');
     const dose = $('.h-dose', cell);
     const name = nameEl.value.trim();
@@ -807,14 +839,16 @@
     const d = S.draft;
     $$('#vform [data-field]').forEach((el) => (d[el.dataset.field] = el.value.trim()));
     d.rx = d.rx || {};
-    $$('#vform [data-rx]').forEach((el) => (d.rx[el.dataset.rx] = el.value.trim()));
-    d.rx.herbs = collectHerbs();
+    const rx = tabs.current(d);
+    $$('#vform [data-rx]').forEach((el) => (rx[el.dataset.rx] = el.value.trim()));
+    rx.herbs = collectHerbs();
     return d;
   }
 
   async function saveVisit({ auto = false } = {}) {
     if (!S.draft || !$('#vform')) return true;
     const d = collectDraft();
+    tabs.trimBlank(d);
     if (!d.date) {
       toast('请先填写就诊日期', 'warn');
       return false;
@@ -1158,24 +1192,24 @@
       updateRxInfo();
       markDirty();
     },
-    'copy-prev-rx': () => {
+    'copy-prev-rx': async () => {
       const d = collectDraft();
-      const vs = visitsOf(d.patientId).filter((v) => v.id !== d.id && (!d.date || (v.date || '') <= d.date));
-      const prev = vs[vs.length - 1];
-      if (!prev || !(prev.rx && (prev.rx.herbs || []).length)) return toast('没有找到上一次的处方', 'warn');
-      setHerbs(clone(prev.rx.herbs));
-      if (!d.rx.name) $('[data-rx=name]').value = prev.rx.name || '';
-      // 仅替换新建时的默认值或之前自动带入的值，保留手填内容和已保存医案的原值。
-      if (!d.id) {
-        for (const key of ['doses', 'usage']) {
-          const field = $(`[data-rx="${key}"]`);
-          const value = String(prev.rx[key] ?? '').trim();
-          if (value && field.value === autoRxValues.get(field)) {
-            field.value = value;
-            autoRxValues.set(field, field.value);
-          }
-        }
+      const vs = visitsOf(d.patientId);
+      const prev = d.id ? vs[vs.findIndex((v) => v.id === d.id) - 1] : vs.filter((v) => !d.date || v.date <= d.date).at(-1);
+      if (!prev || !Logic.prescriptions(prev).some((r) => r.herbs?.length)) return toast('没有找到上一次的处方', 'warn');
+      const rx = tabs.current(d);
+      const source = await tabs.choose(prev);
+      if (!source || S.draft !== d || !$('#vform')) return;
+      if ((d.extraRx || prev.extraRx) && rx.herbs.length && !await confirmSheet('替换处方', `只替换当前方${tabs.index(d) + 1}的药味？请核对剂数和用法。`, '替换')) return;
+      if (S.draft !== d || tabs.current(d) !== rx || !$('#vform')) return;
+      setHerbs(clone(source.herbs));
+      if (!rx.name || (prev.extraRx && !manualRxFields.get(rx)?.has('name'))) $('[data-rx=name]').value = source.name || '';
+      for (const key of ['doses', 'usage']) {
+        if (manualRxFields.get(rx)?.has(key) || (d.id && rx[key])) continue;
+        if (source[key] || prev.extraRx) $(`[data-rx="${key}"]`).value = source[key] || '';
       }
+      collectDraft();
+      tabs.render();
       toast('已带入 ' + prev.date + ' 的处方');
     },
     'copy-prev-case': () => {
@@ -1197,13 +1231,7 @@
     },
     'copy-rx': async () => {
       const d = collectDraft();
-      const text = (d.rx.name ? d.rx.name + '\n' : '') + Logic.rxLine(d.rx).replace(/、/g, '　') + (d.rx.doses ? `\n共 ${d.rx.doses} 剂` : '') + (d.rx.usage ? '，' + d.rx.usage : '');
-      try {
-        await navigator.clipboard.writeText(text);
-        toast('方药已复制');
-      } catch (e) {
-        await sheet({ title: '长按复制', body: `<p class="rx-text">${esc(text)}</p>`, buttons: [{ text: '好', value: true, primary: true }] });
-      }
+      return copyRxText(formatRxText(tabs.current(d)));
     },
     'paste-rx': async () => {
       const ta = document.createElement('div');
@@ -1244,7 +1272,7 @@
     markDirty();
   }
 
-  ToolsUI = window.ClinicTools({ S, $, $$, esc, clone, Logic, page, bar, backBtn, chipHtml, go, getPatient, getVisit, patientsActive, visitsOf, fmtWhen, sheet, confirmSheet, toast, commit, defDoses, defUsage, collectDraft, setHerbs, fillHerbList, reconcile: () => Acu_ui?.reconcile() });
+  ToolsUI = window.ClinicTools({ S, $, $$, esc, clone, Logic, page, bar, backBtn, chipHtml, go, getPatient, getVisit, patientsActive, visitsOf, fmtWhen, sheet, confirmSheet, toast, commit, defDoses, defUsage, collectDraft, currentRx: tabs.current, setHerbs, fillHerbList, reconcile: () => Acu_ui?.reconcile() });
   Object.assign(acts, ToolsUI.acts);
 
   // 针灸部分

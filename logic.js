@@ -100,6 +100,31 @@
     };
   }
 
+  // 第一张沿用旧字段。只有多方医案才写 extraRx，旧记录不需要迁移。
+  function prescriptions(v) {
+    return [v.rx || {}, ...(v.extraRx || [])];
+  }
+
+  function setPrescriptions(v, list) {
+    if (!list.length) throw new Error('至少保留一张处方');
+    v.rx = list[0];
+    if (list.length > 1) v.extraRx = list.slice(1);
+    else delete v.extraRx;
+  }
+
+  function rxLabel(rx, i) {
+    return [`方${i + 1}`, rx.name, rx.doses && `${rx.doses}剂`, rx.usage].filter(Boolean).join(' · ');
+  }
+
+  // 演变表按方序分别比较，不能把同诊不同方的同名药合并。
+  function rxSeries(visits, index) {
+    return visits.map((v) => ({ ...v, rx: prescriptions(v)[index] || {}, extraRx: [] }));
+  }
+
+  function rxSlots(visits) {
+    return Array.from({ length: visits.reduce((n, v) => Math.max(n, 1 + (v.extraRx?.length || 0)), 1) }, (_, i) => i);
+  }
+
   // ---------- 处方演变表 ----------
   // visits：同一患者的医案，按日期从早到晚排好。
   // 返回：每一行一味药，每一列一次就诊。
@@ -281,13 +306,15 @@
         const ql = q.toLowerCase();
         const has = (s) => String(s || '').toLowerCase().includes(ql);
 
-        if (field === 'all' || field === 'herb') {
-          const herbs = ((v.rx && v.rx.herbs) || []).filter((h) => has(h.name));
-          herbs.forEach((h) => hits.push({ label: '药味', text: h.name + ' ' + formatDose(h) + (h.method ? `（${h.method}）` : ''), herb: true }));
-        }
-        if (field === 'all' || field === 'rxname') {
-          if (has(v.rx && v.rx.name)) hits.push({ label: '方名', text: v.rx.name });
-        }
+        prescriptions(v).forEach((rx, i, all) => {
+          const prefix = all.length > 1 ? `方${i + 1} · ` : '';
+          if (field === 'all' || field === 'herb') {
+            const herbs = (rx.herbs || []).filter((h) => has(h.name));
+            herbs.forEach((h) => hits.push({ label: prefix + '药味', text: h.name + ' ' + formatDose(h) + (h.method ? `（${h.method}）` : ''), herb: true }));
+          }
+          if ((field === 'all' || field === 'rxname') && has(rx.name)) hits.push({ label: prefix + '方名', text: rx.name });
+          if (field === 'all' && has(rx.usage)) hits.push({ label: prefix + '用法', text: rx.usage });
+        });
         const fields = field === 'all' ? TEXT_FIELDS.map((f) => f[0]) : FIELD_GROUPS[field] || [];
         for (const key of fields) {
           if (has(v[key])) {
@@ -403,14 +430,14 @@
     const dead = new Set((db.patients || []).filter((p) => p.deletedAt).map((p) => p.id));
     for (const v of db.visits || []) {
       if (v.deletedAt || dead.has(v.patientId)) continue;
-      for (const h of (v.rx && v.rx.herbs) || []) {
+      for (const rx of prescriptions(v)) for (const h of rx.herbs || []) {
         const k = herbKey(h.name);
         if (!k) continue;
         if (!map.has(k)) map.set(k, { count: 0, doses: new Map() });
         const m = map.get(k);
         m.count += 1;
         const d = formatDose(h);
-        if (d) m.doses.set(d, (m.doses.get(d) || 0) + 1);
+        if (d && !v.extraRx?.length) m.doses.set(d, (m.doses.get(d) || 0) + 1);
       }
     }
     for (const m of map.values()) {
@@ -685,12 +712,14 @@
     const L = [];
     L.push(`## ${visitLabel(i)}　${v.date || ''}${opts.currentId && opts.currentId === v.id ? '（本次）' : ''}${opts.withIds && v.id ? `　〔visit_id: ${v.id}〕` : ''}`);
     for (const [k, label] of MD_FIELDS) if (String(v[k] || '').trim()) L.push(`- ${label}：${String(v[k]).trim().replace(/([。；，、])?\n+/g, (m, p1) => p1 || '；')}`);
-    const rx = v.rx || {};
-    const n = ((rx.herbs || []).filter((h) => herbKey(h.name))).length;
-    if (n) {
-      L.push(`- 处方${rx.name ? `（${rx.name}）` : ''}：${rxLine(rx)}；共${n}味${rx.doses ? `，${rx.doses}剂` : ''}${rx.usage ? `，${rx.usage}` : ''}`);
-      if (prev) L.push(`- 较上诊：${changeLine((prev.rx || {}).herbs, rx.herbs)}`);
-    } else L.push('- 处方：无');
+    prescriptions(v).forEach((rx, index, list) => {
+      const label = list.length > 1 ? `处方${index + 1}` : '处方';
+      const n = (rx.herbs || []).filter((h) => herbKey(h.name)).length;
+      if (!n) return L.push(`- ${label}：无`);
+      L.push(`- ${label}${rx.name ? `（${rx.name}）` : ''}：${rxLine(rx)}；共${n}味${rx.doses ? `，${rx.doses}剂` : ''}${rx.usage ? `，${rx.usage}` : ''}`);
+      const prior = prev && prescriptions(prev)[index];
+      if (prior) L.push(`- 较上诊${index || list.length > 1 ? '方' + (index + 1) : ''}：${changeLine(prior.herbs, rx.herbs)}`);
+    });
     const ph = v.photos || [];
     const tn = ph.filter((x) => x.kind === 'tongue').length;
     const on = ph.length - tn;
@@ -763,9 +792,9 @@
   function similarVisits(db, target, opts = {}) {
     const limit = opts.limit || 12;
     const patients = new Map((db.patients || []).filter((p) => !p.deletedAt).map((p) => [p.id, p]));
-    const tHerbs = herbBaseSet(target.rx);
+    const targetSets = prescriptions(target).map(herbBaseSet);
     const tChief = bigrams(target.chief);
-    const enough = splitTerms(target.pattern).length || splitTerms(target.tcmDx).length || tHerbs.size >= 3 || tChief.size >= 2;
+    const enough = splitTerms(target.pattern).length || splitTerms(target.tcmDx).length || targetSets.some((set) => set.size >= 3) || tChief.size >= 2;
     if (!enough) return [];
     const best = new Map();
     for (const v of db.visits || []) {
@@ -790,14 +819,19 @@
         reasons.push('主诉相似');
       }
       let common = 0;
-      const vh = herbBaseSet(v.rx);
-      if (tHerbs.size && vh.size) {
-        for (const h of tHerbs) if (vh.has(h)) common++;
-        const jac = common / (tHerbs.size + vh.size - common);
-        if (common >= 3 && jac >= 0.2) {
-          score += 5 * jac;
-          reasons.push(`处方重合 ${common} 味`);
+      let bestOverlap = 0;
+      for (const vh of prescriptions(v).map(herbBaseSet)) for (const th of targetSets) {
+        let n = 0;
+        for (const h of th) if (vh.has(h)) n++;
+        const overlap = n / (th.size + vh.size - n || 1);
+        if ((n >= 3 && common < 3) || (overlap > bestOverlap && (n >= 3 || common < 3))) {
+          common = n;
+          bestOverlap = overlap;
         }
+      }
+      if (common >= 3 && bestOverlap >= 0.2) {
+        score += 5 * bestOverlap;
+        reasons.push(`处方重合 ${common} 味`);
       }
       if (score < 2) continue;
       const r = { visit: v, patient: p, score: Math.round(score * 100) / 100, reasons, common };
@@ -862,8 +896,8 @@
     let herbTotal = 0;
     let wSum = 0;
     let wN = 0;
-    for (const v of vs) {
-      const herbs = ((v.rx && v.rx.herbs) || []).filter((h) => herbKey(h.name));
+    for (const v of vs) for (const rx of prescriptions(v)) {
+      const herbs = (rx.herbs || []).filter((h) => herbKey(h.name));
       if (!herbs.length) continue;
       rxCount++;
       herbTotal += herbs.length;
@@ -929,7 +963,7 @@
       herbs,
       patterns: countTerms((v) => splitTerms(v.pattern)),
       dx: countTerms((v) => splitTerms(v.tcmDx)),
-      formulas: countTerms((v) => (formulaBase(v.rx && v.rx.name) ? [formulaBase(v.rx && v.rx.name)] : [])),
+      formulas: countTerms((v) => prescriptions(v).map((rx) => formulaBase(rx.name)).filter(Boolean)),
     };
   }
 
@@ -1034,6 +1068,11 @@
     formatDose,
     sameDose,
     diffRx,
+    prescriptions,
+    setPrescriptions,
+    rxLabel,
+    rxSeries,
+    rxSlots,
     buildEvolution,
     ageOf,
     ageText,
