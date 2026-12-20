@@ -17,6 +17,7 @@ window.AcuUIFactory = function (api) {
     acuList()
       .filter((a) => a.patientId === pid)
       .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.startAt || '').localeCompare(a.startAt || ''));
+  const lastPointRecord = (d) => d.patientId ? acuOf(d.patientId).find((a) => a.id !== d.id && (a.points || []).length) : null;
   const onBed = (n) => activeList().find((a) => Number(a.bed) === n) || null;
   const nameOf = (a) => {
     const p = getPatient(a.patientId);
@@ -624,6 +625,23 @@ window.AcuUIFactory = function (api) {
   // ============================================================
   // 开始扎针 / 编辑记录
   // ============================================================
+  function copySource(d, pending) {
+    const source = d.pointCopySource;
+    return source?.date && source.patientId === d.patientId && !pending?.trim() ? source : null;
+  }
+  function copyButtonText(d, pending) {
+    const source = copySource(d, pending);
+    if (source?.kind === 'last') return '复制上次穴位';
+    return source ? '复制本诊穴位' : '复制当前穴位';
+  }
+  function updateCopyButton(d) {
+    const button = $('[data-act="acu-copy"]');
+    if (button) button.textContent = copyButtonText(d, $('#ptIn')?.value);
+  }
+  function clearCopySourceIfEdited(d, before) {
+    if (d.pointCopySource && (d.pointCopySource.patientId !== d.patientId ||
+      before.length !== d.points.length || before.some((point, i) => point !== d.points[i]))) delete d.pointCopySource;
+  }
   const draftStoreKey = () => 'yian.acuDrafts.' + S.cfg.repo;
   let draftFallback = null;
   function readDrafts() {
@@ -664,9 +682,9 @@ window.AcuUIFactory = function (api) {
     const pending = $('#ptIn').value;
     const symptoms = $('#aSym').value;
     const hasContent = !!(d.newName || d.points.length || pending.trim() || symptoms.trim());
-    const { _sessionId, patientId, newName, newGender, points, pointMarks } = d;
+    const { _sessionId, patientId, newName, newGender, points, pointMarks, pointCopySource } = d;
     if (hasContent) writeDraft(d, {
-      _sessionId, patientId, newName, newGender, points, pointMarks, pending, symptoms,
+      _sessionId, patientId, newName, newGender, points, pointMarks, pointCopySource, pending, symptoms,
       bed: Number($('#aBed').value) || null, durationMin: $('#aDuration').value,
     });
     else if (readDrafts()[d._draftKey]) writeDraft(d, null);
@@ -757,10 +775,10 @@ window.AcuUIFactory = function (api) {
     const isNew = !d.id;
     const active = Acu.isActive(d);
     const c = cfg();
-    const last = d.patientId ? acuOf(d.patientId).find((a) => a.id !== d.id && (a.points || []).length) : null;
+    const last = lastPointRecord(d);
     return `<form id="aform" autocomplete="off" onsubmit="return false">
       <div class="card"><h3>患者${active && d.removingAt && d.bed ? `<span class="bedtag">${d.bed}号床</span>` : ''}</h3><div id="pickBox">${patientPickHtml(d)}</div>${isNew || (active && !d.removingAt) ? sessionFields(d, c) : ''}</div>
-      <div class="card"><h3 class="hflex">穴位 <small id="ncount">${d.points.length ? `${d.points.length} 穴` : ''}</small></h3><div class="chips acu-point-tools"><button type="button" class="lbtn" data-act="acu-copy">复制穴位</button><button type="button" class="lbtn" id="ptSort" hidden>调整顺序</button>${last ? `<button type="button" class="lbtn" data-act="acu-last">用上次的（${esc(last.date)}）</button>` : ''}</div><p class="hint pt-sort-hint" id="ptSortHint" hidden>拖动穴位，或依次点选穴位和目标位置。</p>${ptsEditorHtml(d)}</div>
+      <div class="card"><h3 class="hflex">穴位 <small id="ncount">${d.points.length ? `${d.points.length} 穴` : ''}</small></h3><div class="chips acu-point-tools"><button type="button" class="lbtn" data-act="acu-copy">${copyButtonText(d, d.pending)}</button><button type="button" class="lbtn" id="ptSort" hidden>调整顺序</button>${last ? `<button type="button" class="lbtn" data-act="acu-last">用上次的（${esc(last.date)}）</button>` : ''}</div><p class="hint pt-sort-hint" id="ptSortHint" hidden>拖动穴位，或依次点选穴位和目标位置。</p>${ptsEditorHtml(d)}</div>
       <div class="card"><h3>症状 <small>选填</small></h3><textarea id="aSym" rows="2" placeholder="这次哪里不舒服">${esc(d.symptoms || '')}</textarea></div>
       ${
         isNew
@@ -779,6 +797,9 @@ window.AcuUIFactory = function (api) {
     S.formHash = location.hash;
     if (!S.acuDraft || S.acuDraft._for !== location.hash) {
       S.acuDraft = a ? Object.assign(JSON.parse(JSON.stringify(a)), { _for: location.hash, points: (a.points || []).map(Acu.canonPoint) }) : newDraft(entry);
+      if (a?.date && a.date < Acu.todayStr() && !Acu.isActive(a)) {
+        S.acuDraft.pointCopySource = { kind: 'record', patientId: a.patientId, date: a.date };
+      }
     }
     const d = S.acuDraft;
     page({
@@ -796,13 +817,18 @@ window.AcuUIFactory = function (api) {
         d.q = e.target.value;
         $('#pres').innerHTML = pickResults(d);
       });
+    let before = d.points.slice();
     bindPts(d, () => {
+      clearCopySourceIfEdited(d, before);
+      before = d.points.slice();
+      updateCopyButton(d);
       S.dirty = !!d.id;
       const n = $('#ncount');
       if (n) n.textContent = d.points.length ? `${d.points.length} 穴` : '';
       if (!d.id) persistNewDraft();
     });
     $('#aform').addEventListener('input', (e) => {
+      if (e.target.id === 'ptIn') updateCopyButton(d);
       if (!d.id) return persistNewDraft();
       if (e.target.id === 'ptIn' || e.target.id === 'pq') return;
       if (d.id) S.dirty = true;
@@ -810,6 +836,7 @@ window.AcuUIFactory = function (api) {
     if (!d.id) persistNewDraft();
   }
   function readForm(d) {
+    const before = d.points.slice();
     const v = (id) => {
       const el = $('#' + id);
       return el ? el.value : undefined;
@@ -821,6 +848,8 @@ window.AcuUIFactory = function (api) {
     d.pending = '';
     $('#ptIn').value = '';
     d.points = (d.points || []).map(Acu.canonPoint);
+    clearCopySourceIfEdited(d, before);
+    updateCopyButton(d);
     if (v('aDate') !== undefined && v('aDate')) d.date = v('aDate');
     if (v('aBed') !== undefined) d.bed = Number(v('aBed')) || null;
     if (v('aDuration') !== undefined) d.durationMin = v('aDuration');
@@ -1622,13 +1651,14 @@ window.AcuUIFactory = function (api) {
     },
     'acu-copy': async () => {
       const draft = S.acuDraft;
+      if (!draft) return;
       const pending = $('#ptIn')?.value;
-      const points = (draft?.points || []).map(Acu.canonPoint);
+      const points = draft.points.map(Acu.canonPoint);
       for (const point of Acu.expandGroups(Acu.splitPoints(pending), groups())) Acu.addPoint(points, Acu.canonPoint(point));
       if (!points.length) return toast('还没有穴位可复制', 'warn');
       const name = getPatient(draft.patientId)?.name || draft.newName;
       if (!name) return toast('请先选患者', 'warn');
-      const date = $('#aDate')?.value || (draft.id ? draft.date : Acu.todayStr());
+      const date = copySource(draft, pending)?.date;
       const [, month, day] = /^(?:\d{4})-(\d{2})-(\d{2})$/.exec(date || '') || [];
       const shortDate = month && day ? `${Number(month)}.${Number(day)}` : '';
       const text = `${name}${shortDate}：${points.join('，')}`;
@@ -1684,6 +1714,7 @@ window.AcuUIFactory = function (api) {
       const d = S.acuDraft;
       readForm(d);
       d.patientId = null;
+      delete d.pointCopySource;
       d.newName = '';
       d.q = '';
       viewForm(null, d.bed);
@@ -1692,11 +1723,12 @@ window.AcuUIFactory = function (api) {
     },
     'acu-last': () => {
       const d = S.acuDraft;
-      const last = acuOf(d.patientId).find((a) => a.id !== d.id && (a.points || []).length);
+      const last = lastPointRecord(d);
       if (!last) return;
       readForm(d);
       d.points = [];
       for (const p of last.points) Acu.addPoint(d.points, Acu.canonPoint(p));
+      d.pointCopySource = { kind: 'last', patientId: d.patientId, date: last.date };
       d.pointMarks = savedMarks({ points: d.points, pointMarks: last.pointMarks });
       if (!d.symptoms && last.symptoms) d.symptoms = last.symptoms;
       if (d.id) S.dirty = true;
